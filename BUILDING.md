@@ -38,6 +38,22 @@ openssl rsa -in swupdate-priv.pem -pubout -out swupdate-pub.pem
 ```
 `AAB_SWU_PUB` is baked into the image as `/etc/swupdate/public.pem`; `AAB_SWU_KEY` signs the bundle. Without them the build still finishes, but the bundle is unsigned and the image has no public key, so its updater refuses every bundle.
 
+Instead of passing them on every `make`, you can put them in `buildroot/local.env` (git-ignored; a shell fragment that `post-build.sh` and `post-image.sh` read, the environment wins):
+```
+AAB_SWU_PUB=${AAB_SWU_PUB:-/path/to/swupdate-pub.pem}
+AAB_SWU_KEY=${AAB_SWU_KEY:-/path/to/swupdate-priv.pem}
+```
+
+### Your own values: a second overlay
+Keep everything that is yours (your defaults, extra scripts, keys) out of this tree, so you can follow `dev` or `main` without merging. Buildroot takes several rootfs overlays and several external trees, so add your own next to this one:
+- **A second rootfs overlay.** In menuconfig, *System configuration > Root filesystem overlay directories* takes a space-separated list: keep `$(BR2_EXTERNAL_AA_BRIDGE_PATH)/board/aabridge/rootfs_overlay` and add a directory of your own after it. Two files in it have a meaning to the bridge:
+  - `/usr/share/aa-bridge/defaults.conf`: image defaults in `aa-bridge.conf` syntax (`key=value`). They are read first; the card's `/etc/aa-bridge/aa-bridge.conf` overrides them. Use it for values you want in every card you flash, e.g. `hu_year=` for your vehicle's model year (the code's default is 2024).
+  - `/usr/local/bin/aa-bridge-local.sh` (executable): an optional hook. `aa-bridge.service` starts it in the background after the bridge, with its output in `/var/log/aa-bridge.log`. Use it to start your own extras; the bridge never depends on it.
+- **A second `BR2_EXTERNAL` tree** (`make BR2_EXTERNAL=/path/to/lightning-aa-bridge/buildroot:/path/to/yours ...`) for your own packages or a defconfig of your own.
+- **`buildroot/local.env`** for the signing key paths (see above).
+
+Your private settings then live in a small repository of your own, and your image is this tree plus that overlay.
+
 ### Flash
 ```
 tools/flash-image.sh output/images/sdcard.img /dev/sdX --md-cert-dir DIR --hu-dir DIR \
