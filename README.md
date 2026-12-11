@@ -22,14 +22,14 @@ These are rendered from the UI code on a PC (no phone or camera connected, so th
 | Wireless Android Auto, nothing on the phone to install | Works daily |
 | Everything AA normally gets from the truck: speed, gear, parking brake, EV battery level and range, night mode, wheel buttons, mic | Works |
 | Camera window over Android Auto: drag it, pinch to resize, or go split-screen / full-screen | Works |
-| Camera mirror / flip / zoom / safe-zone crop, settings persist | Works |
+| Camera mirror / flip / zoom, drag to choose the visible part, settings persist | Works |
 | Phone calls through Sync's own phone UI (caller ID on the cluster, steering-wheel answer/hang-up), phone never paired with Sync | Works; stability under long calls still being proven |
 | Battery preconditioning button on the AA screen | Works |
 | Energy page: live power (kW), 30-second mi/kWh, pack temperatures, battery health, 12 V battery, preconditioning state, from the truck's modules over OBD-II | **Beta** (first drives now) |
 | Energy data as a resizable window next to the camera window | Planned |
 | HD voice (wideband calls) | **Experimental** (Settings > Experimental); depends on the Bluetooth dongle |
 | Vehicle GPS relayed to the phone, so Android Auto navigates with the truck's GPS (or the phone's own GPS, a setting) | Works |
-| Settings > Connections: paired phones, Forget, Reset Bluetooth | Works |
+| Settings > Connections: paired phones, Forget, Reset Bluetooth, Pair a phone (3-minute pairing window) | Works |
 | Read-only root (squashfs) with A/B slots: a bad update or a power cut mid-update falls back to the previous slot | Works (Buildroot image) |
 | Signed over-the-air updates from a server you run, fetched whenever the Pi has a network connection (mine: home Wi-Fi while parked); installed into the other slot and never restarted into automatically (you tap "Restart into" on the Debug page) | Works (Buildroot image) |
 
@@ -87,7 +87,8 @@ The Pi's four USB ports are exactly full: two radios, camera, OBD adapter.
 - **Not affiliated with, endorsed by, or supported by Google or Ford.** Android, Android Auto, Pixel and Google are trademarks of Google LLC. Ford, F-150, Lightning and SYNC are trademarks of Ford Motor Company. Raspberry Pi is a trademark of Raspberry Pi Ltd. vLinker, FORScan, Torque, Car Scanner and Ottocast belong to their respective owners. Names are used only to describe what the software talks to or works with. The Android Auto logo appears in the "connecting" placeholder art only to show which picture is missing; it remains Google's trademark and is not covered by this project's licenses.
 - **Use at your own risk.** This is a hobby project that intercepts your phone's connection to your vehicle. It can fail, freeze, or misbehave while you drive. Nothing here is a safety device. Do not interact with the bridge's screens while the vehicle is moving; set it up parked.
 - **Updates are your responsibility.** The over-the-air updater installs only bundles signed with *your* key, and only if you built the image with your public key in it; without one it rejects every bundle. You run the update server and provide the network connection it is reached over. An update is installed into the other slot and never restarts by itself; tapping "Restart into" (or Restart bridge / Reboot Pi) drops Android Auto for roughly 30 seconds, so do it parked.
-- **Change the default Wi-Fi password.** The access point ships with a well-known default (`ap_password` in the config). Anyone who knows it and is in range can join the bridge's network. Set your own before using it.
+- **Wi-Fi password.** If `ap_password` is not set, each device generates its own random password on first boot and hands it to paired phones over Bluetooth; set your own in the config if you prefer.
+- **Bluetooth pairing.** Once a phone is paired, the bridge stops advertising itself. To add a phone, use Settings > Connections > Pair a phone (visible for 3 minutes); Reset Bluetooth also opens the window.
 - **Bluetooth call bridge.** Calls are relayed between two Bluetooth radios, so call audio passes through the Pi. How well it works depends on the dongles and on the phone; a call can drop or go silent. Keep the phone itself usable for calls you cannot afford to lose.
 - **GPS relay.** With GPS source set to Vehicle (the default) the truck's GPS position is sent to the phone, and from there to whatever Android Auto and its apps do with location, exactly as a factory head unit would. Set it to Phone if you prefer the phone's own GPS.
 - **Preconditioning button.** It works by sending the vehicle's navigation channel a synthetic route to a charging stop, the same kind of message Google Maps sends. The cluster may show that destination even though it does not exist. What the truck does with it is Ford's behavior and may change with any SYNC update.

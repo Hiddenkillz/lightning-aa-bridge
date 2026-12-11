@@ -1,2 +1,8 @@
 # per-builder Buildroot settings (signing key paths): see BUILDING.md
 buildroot/local.env
+# never commit keys, certificates or built bundles
+*.pem
+*.key
+*.crt
+*.p12
+*.swu

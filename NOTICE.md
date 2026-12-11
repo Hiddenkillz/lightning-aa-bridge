@@ -37,3 +37,5 @@ The Buildroot tree (`buildroot/`) builds a complete image. The image contains, a
 **Images are not distributed.** This project publishes source only, not `sdcard.img` or `.swu` files. If you build an image and give it to someone, you take on the obligations that come with it: the GPL source offer for the kernel, BusyBox, x264 and the rest (Buildroot's `make legal-info` collects the sources and license texts), the firmware licenses, and H.264 patent licensing for the encoders (Cisco's OpenH264 patent coverage applies only to binaries Cisco distributes).
 
 Not included, on purpose: Android Auto device certificates and head-unit keys (see `README.md`), recorded phone data, and vendor Bluetooth patch files (`.hcd`). The Buildroot image takes Wi-Fi and Bluetooth firmware from linux-firmware; a Pi OS install takes it from the distribution's packages.
+
+Contributors: busterb ([PR #1](https://github.com/Hiddenkillz/lightning-aa-bridge/pull/1)): the hardware H.264 encoder path and its findings (credited in the source comments).
