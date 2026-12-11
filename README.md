@@ -13,7 +13,7 @@ It started as a replacement for an Ottocast adapter that kept failing. It is my 
 
 These are rendered from the UI code on a PC (no phone or camera connected, so the panes show their placeholder art). More, including Settings, Connections, Debug and 720p: [docs/screenshots](docs/screenshots/README.md).
 
-> **Read this before cloning.** The source is here (GPL v3), but you cannot run the vehicle-facing half of it: it needs an Android Auto *device* certificate, the kind a real phone carries, which Google issues and nobody can obtain. Without it, Sync refuses the session. The code is published so it can be read, learned from, and ported, not as a kit. See [About the code](#about-the-code).
+> **Read this before cloning.** The source is here (GPL v3), but you cannot run the vehicle-facing half of it: it needs an Android Auto *device* certificate, the kind a real phone carries, which Google issues and there is no legitimate way for an individual to obtain. Without it, Sync refuses the session. The code is published so it can be read, learned from, and ported, not as a kit. See [About the code](#about-the-code).
 
 ## What it does
 

@@ -52,6 +52,9 @@ url=http://your-server:8000/aa-bridge-latest.swu
 ```
 Serve `aa-bridge-latest.swu` and a text file `aa-bridge-latest.version` (the version string, e.g. `buildroot-20250101`) from the same directory. When the Pi has a network connection, a timer checks the version file. If it differs from the running build, the Pi downloads the bundle (resuming after a power cut), checks the signature and installs it into the inactive slot. Nothing restarts: the Debug page then offers "Restart into <version>". A build that fails to come up falls back to the previous slot. Getting the Pi onto a network for updates is up to you. Its Wi-Fi radio already runs the phone's access point, and a station on the same radio has to use the same channel (`ap_channel`).
 
+### Home network link (not included)
+The Settings "Home Wi-Fi" chip, the Connections "Home network" row and the Experimental "Home Wi-Fi link while driving" toggle report on an optional station that joins your own network while parked (for updates). The station script is not part of this release: without one, those rows simply show "Not connected". If you write your own, it brings up a second interface on the AP's channel (the radio cannot do two channels at once), writes the station's address to `/run/aab-home`, and must remove the station when `/run/aab-moving` exists.
+
 ## Raspberry Pi OS
 
 ### What you need
