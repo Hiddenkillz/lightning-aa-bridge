@@ -17,7 +17,16 @@ sed -e "s/@VERSION@/${VER}/" -e "s/@SHA_ROOT@/$(sha256sum "$SWU/rootfs.squashfs"
     "${BOARD_DIR}/sw-description.in" > "$SWU/sw-description"
 KEY="${AAB_SWU_KEY:-}"
 FILES="sw-description"
-if [ -f "$KEY" ]; then openssl dgst -sha256 -sign "$KEY" "$SWU/sw-description" > "$SWU/sw-description.sig"; FILES="$FILES sw-description.sig"; echo "swu: signed with $KEY"; else echo "swu: UNSIGNED (no $KEY)"; fi
+SIGNED=0
+if [ -f "$KEY" ]; then openssl dgst -sha256 -sign "$KEY" "$SWU/sw-description" > "$SWU/sw-description.sig"; FILES="$FILES sw-description.sig"; SIGNED=1; echo "swu: signed with $KEY"; fi
 ( cd "$SWU" && for f in $FILES rootfs.squashfs boot-a.vfat boot-b.vfat; do echo "$f"; done | cpio -ov -H crc > "${BINARIES_DIR}/aa-bridge-${VER}.swu" 2>/dev/null )
-ln -sf "aa-bridge-${VER}.swu" "${BINARIES_DIR}/aa-bridge-latest.swu"
+if [ "$SIGNED" = 1 ]; then
+    ln -sf "aa-bridge-${VER}.swu" "${BINARIES_DIR}/aa-bridge-latest.swu"
+else   # a device only installs signed bundles: an unsigned one is never published as "latest"
+    rm -f "${BINARIES_DIR}/aa-bridge-latest.swu"
+    echo "################################################################################"
+    echo "swu: WARNING: UNSIGNED bundle (no signing key at $KEY, set AAB_SWU_KEY)."
+    echo "swu: devices refuse it; aa-bridge-latest.swu NOT created. Only sdcard.img is usable."
+    echo "################################################################################"
+fi
 echo "images: ${BINARIES_DIR}/sdcard.img  ${BINARIES_DIR}/aa-bridge-${VER}.swu"

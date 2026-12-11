@@ -29,13 +29,28 @@ int main() {
     CHECK(L.phone.rect.h == 360 && L.phone.rect.w == 640 && L.phone.rect.x == 320 && L.phone_pane.w == W);
     { Prefs q; q.split_ratio = 0.67; L = compute(Mode::Split, q, 1042, 1080, 640, 480, true, true); CHECK(L.phone_pane.h == 722 && L.camera.rect.y >= 722); }   // explicit 2/3
     { Prefs q; L = compute(Mode::Split, q, 1042, 1080, 640, 480, true, true); CHECK(L.phone_pane.h == 540 && L.camera.rect.h > 0 && L.camera.rect.h <= 540); }   // the real window, default 1/2
-    {   // split_cover: the camera COVERS its split pane (no letterbox): 16:9 source, 2/3 split on the real window -> pane 1042x358, crop trimmed to that aspect, safe zone respected
+    {   // split_cover: the camera COVERS its split pane (no letterbox): 16:9 source, 2/3 split on the real window -> pane 1042x358, crop trimmed to that aspect
         splitCover() = true; Prefs q; q.split_ratio = 0.67; L = compute(Mode::Split, q, 1042, 1080, 1280, 720, true, true);
         CHECK(L.camera.rect.x == 0 && L.camera.rect.w == 1042 && L.camera.rect.y == 722 && L.camera.rect.h == 358);
         const int cw = 1280 - L.camera_crop.left - L.camera_crop.right, ch = 720 - L.camera_crop.top - L.camera_crop.bottom;
-        CHECK(cw == 1280 && ch >= 432 && ch <= 448 && L.camera_crop.top > 100);                  // full width kept, height trimmed to ~1042:358 around the centre
-        q.roi = {0.0, 0.0, 1.0, 0.5}; L = compute(Mode::Split, q, 1042, 1080, 1280, 720, true, true);
-        CHECK(L.camera_crop.top == 0 && L.camera_crop.bottom >= 272);                             // safe zone = top half: the crop stays inside it
+        CHECK(cw == 1280 && ch >= 432 && ch <= 448 && L.camera_crop.top > 100);                  // full width kept, height trimmed to ~1042:358 around the centre (pan 0.5 = default)
+        CHECK(std::abs(L.camera_crop.top - L.camera_crop.bottom) <= 2);                           // default: centred
+        // cam_pan_y chooses which part stays: 0 = the top of the picture, 1 = the bottom. Only the OFFSET moves: the crop size is identical at every pan.
+        int heights[3]; int tops[3]; const double pans[3] = {0.0, 0.5, 1.0};
+        for (int i = 0; i < 3; ++i) { q.cam_pan_y = pans[i]; Layout P = compute(Mode::Split, q, 1042, 1080, 1280, 720, true, true);
+            heights[i] = 720 - P.camera_crop.top - P.camera_crop.bottom; tops[i] = P.camera_crop.top;
+            CHECK(P.camera_crop.left == 0 && P.camera_crop.right == 0 && P.camera_crop.top % 2 == 0 && P.camera.rect.w == 1042 && P.camera.rect.h == 358);
+            if (i == 0) CHECK(P.camera_crop.top == 0 && P.camera_crop.bottom > 200);
+            if (i == 2) CHECK(P.camera_crop.bottom == 0 && P.camera_crop.top > 200); }
+        CHECK(heights[0] == heights[1] && heights[1] == heights[2] && heights[0] % 16 == 0);
+        CHECK(tops[0] < tops[1] && tops[1] < tops[2] && std::abs(tops[1] - (720 - heights[1]) / 2) <= 2);   // 0.5 = centred
+        { Prefs g = q; g.cam_pan_y = 0.25; Layout P = compute(Mode::Split, g, 1042, 1080, 1280, 720, true, true);
+          CHECK(std::abs(P.camera_crop.top - (720 - heights[0]) / 4) <= 2 && 720 - P.camera_crop.top - P.camera_crop.bottom == heights[0]); }
+        { Prefs g = q; g.cam_pan_y = std::nan(""); Layout P = compute(Mode::Split, g, 1042, 1080, 1280, 720, true, true); CHECK(P.camera_crop.top == tops[1]); }   // garbage = centred
+        { Prefs g = q; g.cam_pan_y = 7; Layout P = compute(Mode::Split, g, 1042, 1080, 1280, 720, true, true); CHECK(P.camera_crop.bottom == 0); }
+        { Prefs g = q; g.cam_pan_x = 0.0; Layout P = compute(Mode::Split, g, 1042, 1080, 1280, 720, true, true); CHECK(P.camera_crop.top == tops[2]); }  // the other axis does nothing here
+        { CoverTrim t = coverTrim(Mode::Split, q, 1042, 1080, 1280, 720); CHECK(t.axis == 2 && t.excess > 0.6 && t.excess < 0.65); }   // hidden 0.389 / shown 0.611 of the height
+        CHECK(coverTrim(Mode::Pip, q, 1042, 1080, 1280, 720).axis == 0 && coverTrim(Mode::FullCam, q, 1042, 1080, 1280, 720).axis == 0);   // no Fill: nothing trimmed
         { Prefs e; e.split_ratio = 0.67; e.exp_split_cover = true; auto E = compute(Mode::Split, e, 1042, 1080, 1280, 720, true, true);
           CHECK(E.camera.rect.w == 1042); }
         splitCover() = false; L = compute(Mode::Split, Prefs(), 1042, 1080, 1280, 720, true, true);
@@ -65,10 +80,10 @@ int main() {
       CHECK(Prefs().pip_frac == 0.52 && clampPipFrac(0.1) == kPipMinFrac && clampPipFrac(5) == kPipMaxFrac);
       CHECK(pipWidthFraction(PipSize::S) == kPipMinFrac && nearestPipSize(0.30) == PipSize::S && nearestPipSize(0.40) == PipSize::M && nearestPipSize(0.52) == PipSize::L); }
 
-    // Safe zone: a narrow tall-ish crop makes a smaller PIP and a correct videocrop
-    p = Prefs(); p.roi = {0.25, 0.0, 0.5, 1.0};                      // centre half of the width
+    // No crop at all for a plain (unzoomed, letterboxed) camera: the whole frame
+    p = Prefs();
     L = compute(Mode::Pip, p, W, H, 640, 480, true, true);
-    CHECK(L.camera_crop.left == 160 && L.camera_crop.right == 160 && L.camera_crop.top == 0 && L.camera_crop.bottom == 0);
+    CHECK(L.camera_crop.left == 0 && L.camera_crop.right == 0 && L.camera_crop.top == 0 && L.camera_crop.bottom == 0);
     {   // crop alignment: the cropped frame's width/height are multiples of camCropAlign() (16) for any zoom/pan; offsets even; crop stays inside the frame
         Prefs z; z.cam_zoom = 2.37; z.cam_cx = 0.71; z.cam_cy = 0.33;
         for (int cw : {1280, 1920}) for (int chh : {720, 1080}) {
@@ -79,7 +94,6 @@ int main() {
         camCropAlign() = 2; Layout Z2 = compute(Mode::FullCam, z, W, H, 1280, 720, false, true, true); camCropAlign() = 16;
         CHECK((1280 - Z2.camera_crop.left - Z2.camera_crop.right) % 2 == 0);
     }
-    CHECK(L.camera.rect.h > L.camera.rect.w * 0.9);                  // crop is 320x480 -> portrait aspect
     CHECK(L.camera.rect.h % 2 == 0 && L.camera.rect.w % 2 == 0);
 
     // No fallbacks: the chosen layout is always laid out. A pane whose source is missing keeps its place and is a placeholder (!live).
@@ -98,7 +112,21 @@ int main() {
     // ---- camera view: Fill, zoom/pan, mirror/flip do not touch the layout ----
     p = Prefs(); p.cam_fill = true;
     L = compute(Mode::FullCam, p, W, H, 640, 480, true, true);                                   // 4:3 source into 16:9: crop top/bottom, cover the window
-    CHECK(L.camera.rect.w == W && L.camera.rect.h == H && L.camera_crop.top == 60 && L.camera_crop.bottom == 68 && L.camera_crop.left == 0 && L.camera_crop.right == 0);   // 360 -> 352 (16-aligned height)
+    CHECK(L.camera.rect.w == W && L.camera.rect.h == H && L.camera_crop.top == 64 && L.camera_crop.bottom == 64 && L.camera_crop.left == 0 && L.camera_crop.right == 0);   // 360 -> 352 (16-aligned height), centred
+    for (double py : {0.0, 1.0}) { Prefs f = p; f.cam_pan_y = py; Layout F = compute(Mode::FullCam, f, W, H, 640, 480, true, true);   // Fill: the same drag chooses the part
+        CHECK(F.camera.rect.w == W && F.camera.rect.h == H && 480 - F.camera_crop.top - F.camera_crop.bottom == 352 && (py == 0.0 ? F.camera_crop.top == 0 : F.camera_crop.bottom == 0)); }
+    {   // Fill on a TALL window (694x720) with a 16:9 camera: trimmed left/right, cam_pan_x chooses; size constant
+        Prefs f = p; int w0 = -1;
+        for (double px : {0.0, 0.5, 1.0}) { f.cam_pan_x = px; Layout F = compute(Mode::FullCam, f, 694, 720, 1280, 720, true, true);
+            const int w = 1280 - F.camera_crop.left - F.camera_crop.right; if (w0 < 0) w0 = w;
+            CHECK(w == w0 && w % 16 == 0 && F.camera_crop.top == 0 && F.camera_crop.bottom == 0 && F.camera_crop.left % 2 == 0);
+            if (px == 0.0) CHECK(F.camera_crop.left == 0);
+            if (px == 1.0) CHECK(F.camera_crop.right == 0);
+            if (px == 0.5) CHECK(std::abs(F.camera_crop.left - F.camera_crop.right) <= 2); }
+        CHECK(coverTrim(Mode::FullCam, f, 694, 720, 1280, 720).axis == 1); }
+    {   // letterboxed (no cover): the pan changes nothing
+        Prefs f; f.cam_pan_y = 0.0; f.cam_pan_x = 1.0; Layout F = compute(Mode::FullCam, f, W, H, 640, 480, true, true);
+        CHECK(F.camera.rect.w == 960 && F.camera_crop.top == 0 && F.camera_crop.bottom == 0 && F.camera_crop.left == 0 && F.camera_crop.right == 0); }
     L = compute(Mode::Pip, p, W, H, 640, 480, true, true);                                       // Fill is a full-screen option only
     CHECK(L.camera.rect.w == 664 && L.camera_crop.top == 0);
     p = Prefs(); p.cam_zoom = 2.0; p.cam_cx = 0.5; p.cam_cy = 0.5;
@@ -107,8 +135,9 @@ int main() {
     p.cam_cx = 0.0; p.cam_cy = 1.0;                                                              // panned to the top-right... clamped to the edge of the picture
     L = compute(Mode::FullCam, p, W, H, 640, 480, true, true);
     CHECK(L.camera_crop.left == 0 && L.camera_crop.right == 320 && L.camera_crop.bottom == 0 && L.camera_crop.top == 240);
-    p = Prefs(); p.roi = {0.0, 0.0, 0.5, 1.0}; p.cam_zoom = 2.0; p.cam_cx = 1.0; p.cam_cy = 0.5;   // zoom lives INSIDE the safe zone
-    { Roi v = viewRoi(p); CHECK(std::abs(v.x - 0.25) < 1e-9 && std::abs(v.w - 0.25) < 1e-9 && std::abs(v.h - 0.5) < 1e-9); }
+    p = Prefs(); p.cam_zoom = 2.0; p.cam_cx = 1.0; p.cam_cy = 0.5;                                // the zoomed view inside the whole frame
+    { Roi v = viewRoi(p); CHECK(std::abs(v.x - 0.5) < 1e-9 && std::abs(v.w - 0.5) < 1e-9 && std::abs(v.y - 0.25) < 1e-9 && std::abs(v.h - 0.5) < 1e-9); }
+    { Roi v = viewRoi(Prefs()); CHECK(v.full()); }                                                // unzoomed: the full frame (no saved zone narrows it)
     p = Prefs(); p.cam_mirror = true; p.cam_flip = true;
     L = compute(Mode::FullCam, p, W, H, 640, 480, true, true);
     CHECK(L.camera.rect.w == 960 && L.camera_crop.left == 0);                                    // flips are applied by the video element, not the layout

@@ -31,7 +31,6 @@ static void save(const std::string& name, const Canvas& c) {   // composite over
 static Model mk(Mode mode, const Prefs& p = Prefs()) {   // nothing live: Android Auto and the camera show their placeholder art
     Model m; m.mode = mode; m.prefs = p; m.phone = false; m.camera = false;
     m.layout = compute(mode, p, W, H, 640, 480, false, false);
-    m.cam_view = compute(Mode::FullCam, Prefs(), W, H, 640, 480, false, true).camera.rect;
     m.build = "buildroot-20250101"; m.software_line = "buildroot-20250101, slot A";
     m.energy_shown = true;
     return m;

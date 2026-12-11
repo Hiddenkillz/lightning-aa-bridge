@@ -6,7 +6,13 @@ T="${TARGET_DIR}"
 mkdir -p "$T/data" "$T/etc/aa-bridge" "$T/var/log" "$T/var/lib/bluetooth" "$T/var/lib/aa-bridge" "$T/run/aa-bridge"
 # swupdate verification key (public half of your signing key: set AAB_SWU_PUB), installed when present on the build host
 PUB="${AAB_SWU_PUB:-}"
-[ -f "$PUB" ] && install -D -m 0644 "$PUB" "$T/etc/swupdate/public.pem"
+if [ -f "$PUB" ]; then install -D -m 0644 "$PUB" "$T/etc/swupdate/public.pem"
+else
+    echo "################################################################################"
+    echo "post-build: WARNING: no update verification key ($PUB, set AAB_SWU_PUB): this image"
+    echo "post-build: cannot install update bundles (swupdate refuses every one: fails closed)."
+    echo "################################################################################"
+fi
 # swupdate hardware compatibility file: "<board> <revision>"; sw-description lists the revision ("rpi4")
 printf 'aab rpi4\n' > "$T/etc/hwrevision"
 # no getty / no network wait on a headless device

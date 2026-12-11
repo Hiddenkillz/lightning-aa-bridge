@@ -13,12 +13,45 @@ echo "=== $(date) aa-bridge-setup start ==="
 
 # Single source of truth = /etc/aa-bridge/aa-bridge.conf (the daemon sends the SAME ssid/password to the phone
 # over Bluetooth). Environment variables still override for ad-hoc testing.
+# Same layering as the daemon (main.cpp): the image's defaults file first, the card's aa-bridge.conf key by key on top.
 CONF=/etc/aa-bridge/aa-bridge.conf
-conf() { [ -f "$CONF" ] && sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" | head -1 | tr -d '\r'; }
+DEFAULTS=/usr/share/aa-bridge/defaults.conf
+conf_in() { [ -f "$2" ] && sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$2" | head -1 | tr -d '\r'; }
+conf() { if [ -f "$CONF" ] && grep -q "^[[:space:]]*$1[[:space:]]*=" "$CONF"; then conf_in "$1" "$CONF"; else conf_in "$1" "$DEFAULTS"; fi; }
 IFACE=${AP_IFACE:-$(conf ap_iface)}; IFACE=${IFACE:-wlan0}
 AP_CHANNEL=${AP_CHANNEL:-$(conf ap_channel)}; AP_CHANNEL=${AP_CHANNEL:-44}
 SSID=${AP_SSID:-$(conf ap_ssid)};    SSID=${SSID:-AABridge}
-PASS=${AP_PASSWORD:-$(conf ap_password)}; PASS=${PASS:-aabridgepass}
+PASS=${AP_PASSWORD:-$(conf ap_password)}
+# AP password (same rules as src/ApPassword.h, keep the two in step): a configured password wins; empty or the old public default "aabridgepass"
+# -> the random password generated once and kept in /var/lib/aa-bridge/ap_password (0600, data partition; /run/aa-bridge/ap_password for this
+# boot if that is not writable). Created atomically with ln (never replaces a file the daemon wrote first), so hostapd and the Bluetooth
+# hand-off always get the same one. Never logged.
+pass_ok() { [ "${#1}" -ge 8 ] && [ "${#1}" -le 63 ] && case "$1" in *[![:print:]]*) false ;; *) true ;; esac; }
+stored_pass() {   # $1 = file; prints the password, logs to stderr
+  f=$1; d=${f%/*}
+  [ -d "$d" ] || mkdir -p "$d" 2>/dev/null
+  cur=$(head -n1 "$f" 2>/dev/null | tr -d '\r')
+  if [ -n "$cur" ] && pass_ok "$cur"; then chmod 600 "$f" 2>/dev/null; echo "[setup] AP password: using the generated password stored in $f (not logged)" >&2; printf '%s' "$cur"; return 0; fi
+  new=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16)
+  [ "${#new}" -eq 16 ] || { echo "[setup] AP password: no random source" >&2; return 1; }
+  tmp="$f.tmp.$$"; rm -f "$tmp"
+  ( umask 077; printf '%s\n' "$new" > "$tmp" ) 2>/dev/null || { rm -f "$tmp"; echo "[setup] AP password: cannot write in $d" >&2; return 1; }
+  chmod 600 "$tmp"; sync
+  if [ -e "$f" ]; then mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }   # present but damaged: replace it
+  else ln "$tmp" "$f" 2>/dev/null; rm -f "$tmp"; fi                         # never replaces: if the daemon got there first, its file stays
+  sync
+  cur=$(head -n1 "$f" 2>/dev/null | tr -d '\r')
+  pass_ok "$cur" || { echo "[setup] AP password: $f unreadable after writing" >&2; return 1; }
+  if [ "$cur" = "$new" ]; then echo "[setup] AP password: generated a random password, stored in $f (not logged)" >&2
+  else echo "[setup] AP password: using the generated password stored in $f (not logged)" >&2; fi
+  printf '%s' "$cur"
+}
+if [ -z "$PASS" ] || [ "$PASS" = aabridgepass ]; then
+  if [ -z "$PASS" ]; then echo "[setup] ap_password not set"; else echo "[setup] ap_password is the old public default: not used"; fi
+  PASS=$(stored_pass /var/lib/aa-bridge/ap_password) || PASS=$(stored_pass /run/aa-bridge/ap_password) || { PASS=; echo "[setup] WARNING: no AP password available: the access point will not start"; }
+else
+  echo "[setup] AP password: the configured one (not logged)"
+fi
 BT_NAME=${BT_NAME:-$(conf bt_name)}; BT_NAME=${BT_NAME:-AA-Bridge}
 echo "[setup] iface=$IFACE ssid=$SSID bt_name=$BT_NAME (password from conf, not logged)"
 
@@ -45,6 +78,9 @@ sleep 1
 # ---- Wi-Fi AP ----
 # Basic 11a config is the proven fallback; try 11n/11ac (HT40) first for throughput/latency. Channel: default 44; if you use the optional home-network
 # station, set ap_channel to your home network's channel (brcmfmac needs the AP and a station on the same radio to share one channel).
+# The hostapd files carry the passphrase: private to root (umask 077, and old copies removed first: a redirect into an existing file keeps its mode)
+OLD_UMASK=$(umask); umask 077
+rm -f /tmp/aa-bridge-hostapd-base.conf /tmp/aa-bridge-hostapd.conf
 cat > /tmp/aa-bridge-hostapd-base.conf << EOT
 interface=${IFACE}
 driver=nl80211
@@ -72,6 +108,7 @@ ieee80211ac=1
 vht_capab=[SHORT-GI-80]
 vht_oper_chwidth=0
 EOT
+umask "$OLD_UMASK"
 cat > /tmp/aa-bridge-dnsmasq.conf << EOT
 interface=${IFACE}
 port=0

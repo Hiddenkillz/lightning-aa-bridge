@@ -253,6 +253,7 @@ private:
                 self->clearRefused(addrOf(devs));
                 self->sessions_++;
                 std::thread([self, fd, devs] {
+                    if (!self->handoffAllowed(devs)) { ::close(fd); self->sessions_--; return; }   // the Wi-Fi password goes to bonded, Trusted phones only
                     self->waitForAp();
                     bool ok = btboot::runWifiBootstrap(fd, self->params(), [](const std::string& s) { LOG(s); });
                     LOG(std::string("wireless bootstrap ") + (ok ? "COMPLETE" : "INCOMPLETE (the phone did not send its final Wi-Fi status over Bluetooth; it may still join and connect, watch the [Wifi]/[HeadUnit] lines)") + " for " << devs);
@@ -282,8 +283,15 @@ private:
         if (!r) return 0; GVariant* v = nullptr; g_variant_get(r, "(v)", &v); uint32_t cls = v && g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32) ? g_variant_get_uint32(v) : 0;
         if (v) g_variant_unref(v); g_variant_unref(r); return cls;
     }
+    static bool devFlagOn(GDBusConnection* c, const std::string& dev, const char* prop) {
+        GVariant* r = g_dbus_connection_call_sync(c, "org.bluez", dev.c_str(), "org.freedesktop.DBus.Properties", "Get", g_variant_new("(ss)", "org.bluez.Device1", prop),
+                                                  G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr);
+        if (!r) return false; GVariant* v = nullptr; g_variant_get(r, "(v)", &v); const bool b = v && g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN) && g_variant_get_boolean(v);
+        if (v) g_variant_unref(v); g_variant_unref(r); return b;
+    }
     static void onAgentCall(GDBusConnection* conn, const gchar*, const gchar*, const gchar*, const gchar* method,
-                            GVariant* params, GDBusMethodInvocation* inv, gpointer) {
+                            GVariant* params, GDBusMethodInvocation* inv, gpointer ud) {
+        auto* self = static_cast<Impl*>(ud);
         std::string m = method;
         LOG("pairing agent: " << m);
         if (params && g_variant_n_children(params) > 0) {
@@ -293,6 +301,17 @@ private:
                 if (!veh.empty() && dev.rfind(veh + "/", 0) == 0 && isPhoneClass(deviceClass(conn, dev.c_str()))) {
                     LOG("pairing agent: REJECTED " << m << " from a phone on the vehicle radio (" << dev << "): phones pair with the phone radio only");
                     g_variant_unref(a0); g_dbus_method_invocation_return_dbus_error(inv, "org.bluez.Error.Rejected", "vehicle radio: vehicle only"); return;
+                }
+                // Phone radio, pairing policy: new pairings only while no phone is bonded or a pairing window is open. (The radio is not pairable outside
+                // that either, so the kernel refuses most attempts before they get here.) A bonded phone reconnecting needs none of this; the vehicle we
+                // pair with ourselves (bt_pair_initiate) is let through.
+                if (self && dev.rfind(self->ad_ + "/", 0) == 0 && !self->pairingAllowed() && !self->isOurCar(dev)) {
+                    const bool pairing = m == "RequestPinCode" || m == "RequestPasskey" || m == "RequestConfirmation" || m == "RequestAuthorization";
+                    if (pairing || (m == "AuthorizeService" && !devFlagOn(conn, dev, "Paired"))) {
+                        LOG("pairing agent: REJECTED " << m << " from " << dev << " on the phone radio: pairing is closed (" << self->bonded_phones_.load()
+                            << " phone(s) paired). To pair a phone: Settings > Connections > Pair a phone (opens it for " << mss(self->pair_window_s_ * 1000) << "), or Reset Bluetooth");
+                        g_variant_unref(a0); g_dbus_method_invocation_return_dbus_error(inv, "org.bluez.Error.Rejected", "pairing closed"); return;
+                    }
                 }
             }
             g_variant_unref(a0);
@@ -341,27 +360,117 @@ private:
         return o.str();
     }
 
-    // Self-heal for the phone adapter's visibility: BlueZ (main.conf DiscoverableTimeout, an adapter power cycle, a USB re-enumeration of the dongle) can drop
-    // Discoverable/Pairable behind our back; the user then sees only the vehicle-side dongle when trying to pair a phone (observed at first pairing). Checked each nudge.
+    // ---- phone radio pairing policy (see BtBootstrap.h) ---------------------------------------------------------------
+    // No phone bonded: discoverable + pairable. Phones bonded: powered and connectable (bonded phones reconnect by paging us, and our own ConnectProfile
+    // nudges page them: neither needs discoverable or pairable), but hidden and not pairable, except while a pairing window is open. Re-checked on every
+    // nudge tick, so it also self-heals: BlueZ (main.conf timeouts, an adapter power cycle, a USB re-enumeration) can change visibility behind our back
+    // (once the user saw only the vehicle-side dongle when pairing a phone) -- but it never re-opens visibility while the policy says closed.
+    static int64_t steadyMs() { return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    std::atomic<int64_t> pair_until_ms_{0};          // end of the pairing window (steadyMs); 0 = none
+    int pair_window_s_ = BtBootstrap::kPairWindowS;  // window length (test hook AA_BT_PAIR_WINDOW_S)
+    std::mutex vis_m_; int vis_applied_ = -1;        // visibility last applied: 1 open, 0 closed, -1 not yet (under vis_m_)
     std::atomic<int> disc_heals_{0};
-    void healDiscoverable(bool force = false) {   // force: re-assert even when it still reads discoverable (after Reset Bluetooth)
-        if (!force) {
-            GVariant* r = call(ad_.c_str(), "org.freedesktop.DBus.Properties", "Get", g_variant_new("(ss)", "org.bluez.Adapter1", "Discoverable")); if (!r) return;
-            GVariant* v = nullptr; g_variant_get(r, "(v)", &v); const bool disc = v && g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN) && g_variant_get_boolean(v); if (v) g_variant_unref(v); g_variant_unref(r);
-            if (disc) return;
-        }
-        const char* ad = ad_.c_str();
-        setProp(ad, "org.bluez.Adapter1", "Powered", g_variant_new_boolean(TRUE));
-        setProp(ad, "org.bluez.Adapter1", "Pairable", g_variant_new_boolean(TRUE));
-        setProp(ad, "org.bluez.Adapter1", "PairableTimeout", g_variant_new_uint32(0));
-        setProp(ad, "org.bluez.Adapter1", "DiscoverableTimeout", g_variant_new_uint32(0));
-        setProp(ad, "org.bluez.Adapter1", "Discoverable", g_variant_new_boolean(TRUE));
-        if (force) { LOG("Connections: phone radio " << ad_ << " pairable + discoverable again"); return; }
-        const int n = ++disc_heals_;
-        if (n <= 20 || n % 100 == 0) LOG("phone adapter " << ad_ << " was NOT discoverable: made discoverable+pairable again (" << n << "x)");
+    std::mutex car_m_; std::string car_addr_;        // the vehicle we pair with ourselves (bt_pair_initiate): never blocked by the phone-radio policy
+public:
+    std::atomic<int> bonded_phones_{-1};             // phones bonded to the phone radio as last counted (-1 = not known yet: counts as none)
+    bool windowOpen() const { return steadyMs() < pair_until_ms_.load(); }
+    int windowLeftMs() const { const int64_t l = pair_until_ms_.load() - steadyMs(); return l > 0 ? (int)l : 0; }
+    bool pairingAllowed() const { return bonded_phones_.load() <= 0 || windowOpen(); }
+    bool isOurCar(const std::string& dev) { std::lock_guard<std::mutex> g(car_m_); return !car_addr_.empty() && addrOfPath(dev) == car_addr_; }
+    static std::string mss(int ms) { const int t = (ms + 999) / 1000; char b[16]; snprintf(b, sizeof b, "%d:%02d", t / 60, t % 60); return b; }
+    void openPairingWindow(const std::string& why) {
+        pair_until_ms_ = steadyMs() + (int64_t)pair_window_s_ * 1000;
+        LOG("pairing window OPEN for " << mss(pair_window_s_ * 1000) << " (" << why << "): the phone radio is visible and pairable");
+        g_timeout_add_seconds((guint)pair_window_s_ + 1, onWindowEnd, this);   // default context = our loop; a re-opened window's earlier timer finds it still open and does nothing
     }
+    static gboolean onWindowEnd(gpointer ud) {
+        auto* s = static_cast<Impl*>(ud);
+        if (!s->stopping_ && !s->windowOpen()) { LOG("pairing window closed"); s->applyVisibility(); s->publishSnapshot(); }
+        return G_SOURCE_REMOVE;
+    }
+    // Phones bonded to the phone radio (class Phone, or class unknown); -1 when BlueZ did not answer. A vehicle paired on this radio does not count.
+    int countBondedPhones() {
+        GVariant* r = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", nullptr); if (!r) return -1;
+        int n = 0;
+        GVariant* objs = g_variant_get_child_value(r, 0); GVariantIter it; g_variant_iter_init(&it, objs); const gchar* path; GVariant* ifaces;
+        while (g_variant_iter_next(&it, "{&o@a{sa{sv}}}", &path, &ifaces)) {
+            if (std::string(path).rfind(ad_ + "/", 0) == 0) if (GVariant* dev = g_variant_lookup_value(ifaces, "org.bluez.Device1", G_VARIANT_TYPE("a{sv}"))) {
+                gboolean paired = FALSE; guint32 cls = 0; g_variant_lookup(dev, "Paired", "b", &paired); g_variant_lookup(dev, "Class", "u", &cls);
+                if (paired && (cls == 0 || isPhoneClass(cls))) ++n;
+                g_variant_unref(dev); }
+            g_variant_unref(ifaces);
+        }
+        g_variant_unref(objs); g_variant_unref(r); return n;
+    }
+private:
+    bool adapterFlag(const char* prop, bool& out) {
+        GVariant* r = call(ad_.c_str(), "org.freedesktop.DBus.Properties", "Get", g_variant_new("(ss)", "org.bluez.Adapter1", prop)); if (!r) return false;
+        GVariant* v = nullptr; g_variant_get(r, "(v)", &v); const bool ok = v && g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN); if (ok) out = g_variant_get_boolean(v);
+        if (v) g_variant_unref(v); g_variant_unref(r); return ok;
+    }
+    // Belt and braces for "hidden but connectable": page scan stays on when discoverable goes off (BlueZ/kernel keep it), but make sure of it through the
+    // kernel management interface, in the background and bounded (btmgmt has hung before). Its reply lists the settings, so the log shows the real state.
+    void assertConnectable() {
+        if (getenv("AA_BT_NO_BTMGMT")) return;                     // test hook (no kernel adapter on the test host)
+        const std::string idx = ad_.substr(ad_.rfind("hci") + 3);
+        std::thread([idx] {
+            const std::string cmd = "timeout 5 btmgmt --index " + idx + " connectable on 2>&1 </dev/null";
+            std::string out; int rc = -1;
+            if (FILE* f = popen(cmd.c_str(), "r")) { char line[300]; while (fgets(line, sizeof line, f)) { out += line; } rc = pclose(f); }
+            while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+            for (auto& ch : out) if (ch == '\n') ch = ' ';
+            LOG("phone radio hci" << idx << ": connectable asserted (btmgmt exit " << (rc >= 0 ? WEXITSTATUS(rc) : rc) << "): " << out);
+        }).detach();
+    }
+public:
+    void applyVisibility(bool force = false) {
+        const int n = countBondedPhones();
+        if (n >= 0) bonded_phones_ = n;                            // BlueZ did not answer: keep the last count
+        const bool open = pairingAllowed();
+        std::lock_guard<std::mutex> g(vis_m_);
+        bool disc = open, pair = open, pow = true;
+        adapterFlag("Discoverable", disc); adapterFlag("Pairable", pair); adapterFlag("Powered", pow);
+        const bool changed = vis_applied_ != (open ? 1 : 0), drift = disc != open || pair != open || !pow;
+        if (!force && !changed && !drift) return;
+        const char* ad = ad_.c_str();
+        if (!pow) setProp(ad, "org.bluez.Adapter1", "Powered", g_variant_new_boolean(TRUE));
+        if (open) {
+            setProp(ad, "org.bluez.Adapter1", "Pairable", g_variant_new_boolean(TRUE));
+            setProp(ad, "org.bluez.Adapter1", "PairableTimeout", g_variant_new_uint32(0));
+            setProp(ad, "org.bluez.Adapter1", "DiscoverableTimeout", g_variant_new_uint32(0));
+            setProp(ad, "org.bluez.Adapter1", "Discoverable", g_variant_new_boolean(TRUE));
+        } else {
+            setProp(ad, "org.bluez.Adapter1", "Discoverable", g_variant_new_boolean(FALSE));
+            setProp(ad, "org.bluez.Adapter1", "Pairable", g_variant_new_boolean(FALSE));
+        }
+        vis_applied_ = open ? 1 : 0;
+        if (changed || force) {
+            const int bp = bonded_phones_.load();
+            if (!open) { LOG("phone radio " << ad_ << ": HIDDEN and not pairable (" << bp << " phone(s) paired; they still connect). Settings > Connections > Pair a phone opens it for "
+                             << mss(pair_window_s_ * 1000)); assertConnectable(); }
+            else if (bp <= 0) LOG("phone radio " << ad_ << ": VISIBLE and pairable (no phone paired yet)");
+            else LOG("phone radio " << ad_ << ": VISIBLE and pairable: pairing window, " << mss(windowLeftMs()) << " left (" << bp << " phone(s) paired)");
+            return;
+        }
+        const int h = ++disc_heals_;
+        if (h <= 20 || h % 100 == 0) LOG("phone adapter " << ad_ << " had drifted (discoverable=" << disc << " pairable=" << pair << " powered=" << pow << "): made "
+                                         << (open ? "discoverable+pairable" : "hidden+not pairable") << " again (" << h << "x)");
+    }
+    // The Wi-Fi details (incl. the AP password) go only to a phone bonded with the phone radio and Trusted. A phone that has just bonded (first
+    // pairing: it opens this profile right after) may not be Trusted yet -- the nudge tick marks bonded phones Trusted -- so it is marked here.
+    bool handoffAllowed(const std::string& dev) {
+        if (dev.rfind(ad_ + "/", 0) != 0) { LOG("Wi-Fi details NOT sent to " << dev << ": not a device of the phone radio"); return false; }
+        if (!devFlagOn(conn_, dev, "Paired")) { LOG("Wi-Fi details NOT sent to " << dev << ": not bonded with the phone radio"); return false; }
+        if (!devFlagOn(conn_, dev, "Trusted")) {
+            LOG("bonded phone " << dev << " not Trusted yet: marking it Trusted before the Wi-Fi hand-off");
+            setProp(dev.c_str(), "org.bluez.Device1", "Trusted", g_variant_new_boolean(TRUE));
+            if (!devFlagOn(conn_, dev, "Trusted")) { LOG("Wi-Fi details NOT sent to " << dev << ": could not mark it Trusted"); return false; }
+        }
+        return true;
+    }
+private:
     void nudgePairedPhones() {
-        healDiscoverable();
+        applyVisibility();
         if (sessions_ > 0) return;
         GVariant* r = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", nullptr);
         if (!r) return;
@@ -491,6 +600,7 @@ public:
     std::atomic<bool> roles_warned_{false};
     void pairWithCar(const std::string& car) {
         if (!cfg_.bt_pair_initiate || car.empty() || stopping_) return;
+        { std::string up = car; for (auto& ch : up) ch = (char)toupper((unsigned char)ch); std::lock_guard<std::mutex> g(car_m_); car_addr_ = up; }
         if (car_busy_.exchange(true)) return;
         if (car_thread_.joinable()) car_thread_.join();
         car_thread_ = std::thread([this, car] { carPairLoop(car); car_busy_ = false; });
@@ -664,6 +774,7 @@ public:
     BtSnapshot buildSnapshot() {
         BtSnapshot s; const std::string dg = dongle();
         s.phone_radio = cfg_.bt_name; s.vehicle_radio = dg.empty() ? std::string() : cfg_.bt_call_name; s.vehicle_paired = dg.empty() ? -1 : 0;
+        { const int bp = bonded_phones_.load(); s.pairing = bp <= 0 ? 2 : windowOpen() ? 1 : 0; s.pairing_left_ms = s.pairing == 1 ? windowLeftMs() : 0; }
         GVariant* r = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", nullptr); if (!r) return s;
         std::vector<std::string> resolved;
         GVariant* objs = g_variant_get_child_value(r, 0); GVariantIter it; g_variant_iter_init(&it, objs); const gchar* path; GVariant* ifaces;
@@ -742,8 +853,11 @@ public:
             std::string under = addr; for (char& ch : under) if (ch == ':') ch = '_';
             const std::string dev = ad_ + "/dev_" + under;
             if (removeDevice(ad_, dev, "forget")) forgotten({dev});
+            if (countBondedPhones() == 0) openPairingWindow("the last phone was forgotten");
+            applyVisibility();
         });
     }
+    void pairNow() { runAction("pair a phone: opening the pairing window", [this] { openPairingWindow("Pair a phone"); applyVisibility(true); }); }
     void reset() {
         runAction("reset Bluetooth (all phones; the vehicle stays paired)", [this] {
             const std::string dg = dongle();
@@ -767,7 +881,8 @@ public:
             for (const auto& d : drop) if (removeDevice(d.first, d.second, d.first == ad_ ? "reset, phone radio" : "reset, phone on the vehicle radio")) gone.push_back(d.second);
             LOG("Connections: reset removed " << gone.size() << " of " << drop.size() << " device(s)");
             forgotten(gone);
-            healDiscoverable(true);
+            openPairingWindow("Reset Bluetooth");
+            applyVisibility(true);
         });
     }
 private:
@@ -797,6 +912,7 @@ private:
             if (i == 59) { LOG("no Bluetooth adapter " << ad_ << " after 60 s; bootstrap disabled"); return; }
         }
         if (stopping_) return;                                       // stop() during the start-up waits: do not enter a loop nobody will quit
+        if (const char* e = getenv("AA_BT_PAIR_WINDOW_S")) pair_window_s_ = std::max(1, atoi(e));   // test hook
         loop_ = g_main_loop_new(nullptr, FALSE);
 
         static GDBusInterfaceVTable pvt = {onProfileCall, nullptr, nullptr, {}};
@@ -808,15 +924,12 @@ private:
         const char* ad = ad_.c_str();
         setProp(ad, "org.bluez.Adapter1", "Powered", g_variant_new_boolean(TRUE));
         setProp(ad, "org.bluez.Adapter1", "Alias", g_variant_new_string(cfg_.bt_name.c_str()));
-        setProp(ad, "org.bluez.Adapter1", "Pairable", g_variant_new_boolean(TRUE));
-        setProp(ad, "org.bluez.Adapter1", "PairableTimeout", g_variant_new_uint32(0));
-        setProp(ad, "org.bluez.Adapter1", "Discoverable", g_variant_new_boolean(TRUE));
-        setProp(ad, "org.bluez.Adapter1", "DiscoverableTimeout", g_variant_new_uint32(0));
+        applyVisibility(true);                                       // pairing policy: visible + pairable only while no phone is bonded (or a pairing window is open)
 
         GVariant* r = call("/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", g_variant_new("(os)", "/aabridge/agent", cfg_.bt_io_cap.c_str()));
         if (r) g_variant_unref(r);
         r = call("/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", g_variant_new("(o)", "/aabridge/agent"));
-        if (r) { LOG("pairing agent registered (" << cfg_.bt_io_cap << ", auto-accept)"); g_variant_unref(r); }
+        if (r) { LOG("pairing agent registered (" << cfg_.bt_io_cap << ", accepts while pairing is open; phone radio: rejects new pairings while it is closed)"); g_variant_unref(r); }
         registerProfile("/aabridge/aaw", kAawUuid, "AA Wireless", true);
         registerProfile("/aabridge/hsp", kHspHs, "HSP HS", false);
         if (cfg_.bt_call_aa && !cfg_.bt_call_bridge && aa_) setupCallAa();
@@ -830,7 +943,7 @@ private:
         });
 
         if (cfg_.bt_monitor) { const int rc = ::system("systemctl restart aa-bridge-btmon.service > /dev/null 2>&1"); LOG("HCI monitor: aa-bridge-btmon.service (btmon -w /var/log/aa-bridge-btmon-up<uptime>-<epoch>.log, supervised by systemd, Restart=always) rc " << rc); }
-        LOG("ready: discoverable as '" << cfg_.bt_name << "'; wifi ssid=" << cfg_.ap_ssid << " bssid=" << params().bssid << " ip=192.168.50.1:5277");
+        LOG("ready: phone radio '" << cfg_.bt_name << "' (" << (pairingAllowed() ? "visible for pairing" : "hidden; paired phones connect") << "); wifi ssid=" << cfg_.ap_ssid << " bssid=" << params().bssid << " ip=192.168.50.1:5277");
         if (const char* e = getenv("AA_BT_NUDGE_S")) nudge_s_ = std::max(1, atoi(e));        // test hook
         t_ready_ = std::chrono::steady_clock::now();
         g_timeout_add_seconds(nudge_s_, onNudge, this);
@@ -858,3 +971,4 @@ void BtBootstrap::setPhoneActive(bool on) { if (impl_) impl_->setPhoneActive(on)
 void BtBootstrap::setSnapshotCallback(std::function<void(const BtSnapshot&)> cb) { if (impl_) impl_->snap_cb_ = std::move(cb); }
 void BtBootstrap::forget(const std::string& addr) { if (impl_) impl_->forget(addr); }
 void BtBootstrap::reset() { if (impl_) impl_->reset(); }
+void BtBootstrap::openPairingWindow() { if (impl_) impl_->pairNow(); }

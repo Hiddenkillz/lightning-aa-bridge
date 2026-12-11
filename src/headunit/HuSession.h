@@ -62,6 +62,7 @@ public:
     void sendTouchFrame(const TouchFrame& f);          // all fingers, phone coordinates (two-finger map zoom etc. pass through unchanged)
 
     bool videoStarted() const { return video_started_; }
+    long msSinceLastRx() const;                         // ms since the phone last sent anything on this session (since construction if nothing yet); any thread
     uint64_t framesReceived() const { return frames_rx_; }
     // Navigation relay (see NavRelay.h): raw messages from the phone's navigation channel, the channel-open event, and nav-focus requests (control channel)
     std::function<void(uint16_t id, const std::string& body)> onNavMessage;
@@ -156,7 +157,8 @@ private:
 
     std::vector<uint8_t> rx_acc_;
 
-    long last_rx_ms_ = 0, rx_msgs_ = 0;                 // for the close-reason log line
+    std::atomic<long> last_rx_ms_{0};                   // when the phone last sent anything (msNow() clock; set at construction): close-reason log line + HeadUnit's takeover rule
+    long rx_msgs_ = 0;                                  // for the close-reason log line
     std::vector<uint8_t> reassembly_[256];
 
     struct OutFrame { std::vector<uint8_t> bytes; };

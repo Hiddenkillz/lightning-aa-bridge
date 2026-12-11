@@ -19,6 +19,8 @@ Restart=always
 WatchdogSec=90
 NotifyAccess=main
 RestartSec=2
+# a stop that gets stuck must not hold up a restart or an update for the default 90 s
+TimeoutStopSec=15
 StandardOutput=append:/var/log/aa-bridge.log
 StandardError=append:/var/log/aa-bridge.log
 

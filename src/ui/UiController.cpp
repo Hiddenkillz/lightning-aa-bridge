@@ -214,7 +214,7 @@ void UiController::setEnergy(const obd::Snapshot& s) { std::lock_guard<std::mute
 void UiController::setBluetooth(const BtSnapshot& s) {
     std::lock_guard<std::mutex> l(m_);
     if (bt_have_ && s == bt_) return;
-    bt_ = s; bt_have_ = true;
+    bt_ = s; bt_have_ = true; bt_rx_ms_ = nowMs();                                // pairing_left_ms counts from now
     if (menu_.screen() == Screen::Connections) renderOverlayLocked();
 }
 // Rows in priority order: what a smaller window would keep is at the top.
@@ -347,8 +347,6 @@ Model UiController::modelLocked() const {
     m.energy_shown = cfg_.obd_enable; if (m.energy_shown) fillEnergyLocked(m);
     m.precond_shown = cfg_.precondition_button; m.precond = precond_; m.base_art = comp_->baseArt(); m.pip_corners = cfg_.pip_corners; m.corner_restore = cfg_.pip_corner_restore && comp_->uiBlender(); m.pip_dragging = pipd_ == PipDrag::Dragging || pinch_ != Pinch::None;   // window moving/resizing: no corner covers (they would trail)
     m.mode = mode_; m.prefs = prefs_; m.phone = phone_; m.camera = camera_; m.moving = moving_; m.layout = layout_;
-    Prefs full = prefs_; full.roi = Roi(); full.cam_zoom = 1.0; full.cam_fill = false;
-    m.cam_view = compute(Mode::FullCam, full, vw_, vh_, cfg_.camera_width, cfg_.camera_height, false, true).camera.rect;
     m.status = std::string(phone_ ? "Phone connected" : "No phone") + "  |  " + (camera_ ? "Camera OK" : "No camera");
     m.build = build_tag_;
     if (menu_.screen() == Screen::Settings || menu_.screen() == Screen::Debug || menu_.screen() == Screen::Connections) { std::ifstream hw("/run/aab-home"); std::getline(hw, m.home_wifi); }   // written by the home-mode station script
@@ -356,6 +354,7 @@ Model UiController::modelLocked() const {
         for (const auto& d : bt_.phones) { Model::BtDevice b; b.name = d.name; b.addr = d.addr; b.connected = d.connected; b.refused = d.refused; m.bt_phones.push_back(b); }
         m.bt_phone_radio = bt_.phone_radio; m.bt_vehicle_radio = bt_.vehicle_radio; m.bt_vehicle_paired = bt_.vehicle_paired;
         m.bt_vehicle_name = bt_.vehicle_name; m.bt_vehicle_connected = bt_.vehicle_connected;
+        m.bt_pairing = bt_.pairing; m.bt_pair_until_ms = bt_rx_ms_ + bt_.pairing_left_ms;
     } else { m.bt_phone_radio = cfg_.bt_name; m.bt_vehicle_radio = cfg_.bt_call_bridge ? cfg_.bt_call_name : std::string(); }
     if (menu_.screen() == Screen::Debug) {                                           // SOFTWARE row (A/B image only: /run/aab-slot exists)
         std::ifstream sl("/run/aab-slot"); std::string slot; if (sl >> slot) {
@@ -432,7 +431,6 @@ void UiController::reshapeTickLocked(int64_t now) {      // the phone never answ
 void UiController::applyLayoutOnlyLocked() {
     Mode m = mode_; Prefs p = prefs_; bool ph = phone_ && !(m == Mode::Split && (split_drag_ || split_hold_)), cam = camera_ && !(m == Mode::Split && split_drag_);   // Split drag: both panes are placeholders while the finger is down (the camera is resized ONCE, on release); the phone pane stays a placeholder until the phone has laid out for the final size
     if (split_drag_ && m == Mode::Split) p.split_ratio = std::clamp(split_frac_, 0.25, 0.75);
-    if (zone_edit_) { m = Mode::FullCam; p.roi = Roi(); p.cam_zoom = 1.0; p.cam_fill = false; ph = false; cam = true; }   // show the whole camera frame while drawing the zone
     const bool want = cfg_.split_reshape && m == Mode::Split && phone_ && ui_config_cb_;      // phone_: its first picture is up (the session is ready for control messages)
     layout_ = compute(m, p, vw_, vh_, cfg_.camera_width, cfg_.camera_height, ph, cam, !want || reshape_ == Reshape::Accepted ? true : false);
     if (m == Mode::Split && !want) layout_ = compute(m, p, vw_, vh_, cfg_.camera_width, cfg_.camera_height, ph, cam, true);
@@ -480,10 +478,10 @@ void UiController::applyLayoutOnlyLocked() {
 }
 
 void UiController::applyLocked() {
-    if (!zone_edit_ && mode_ != prefs_.last_mode) { prefs_.last_mode = mode_; saveLaterLocked(); }      // "Always start on: Last" returns to this
+    if (mode_ != prefs_.last_mode) { prefs_.last_mode = mode_; saveLaterLocked(); }      // "Always start on: Last" returns to this
     if (mode_ != shown_mode_) { shown_mode_ = mode_; mode_changed_ms_ = nowMs(); menu_.noteActivity(mode_changed_ms_); }   // the mode toast shows for a few seconds
     applyLayoutOnlyLocked();
-    std::cout << "[Ui] mode=" << modeName(mode_) << (zone_edit_ ? " (zone edit)" : "") << " phone=" << phone_ << " camera=" << camera_ << std::endl;
+    std::cout << "[Ui] mode=" << modeName(mode_) << " phone=" << phone_ << " camera=" << camera_ << std::endl;
     renderOverlayLocked();
     writeStatusLocked();
 }
@@ -640,10 +638,10 @@ void UiController::onTouchLocked(int x, int y, int action, const TouchFrame* fra
         }
         if (woke) renderOverlayLocked();
         break;
-    case Target::Camera:                                  // the camera picture takes no taps (window buttons do that); full-screen: drag pans a zoomed view
+    case Target::Camera:                                  // the camera picture takes no taps (window buttons do that); full-screen / Split: a drag pans (zoomed view, or the visible part of a trimmed one)
         if (woke) renderOverlayLocked();                  // window buttons appear on the first touch
-        if ((mode_ == Mode::FullCam || mode_ == Mode::Split) && !zone_edit_) panLocked(r.ox, r.oy, action);
-        else if (mode_ == Mode::Pip && !zone_edit_) dragPipLocked(r.ox, r.oy, action);
+        if (mode_ == Mode::FullCam || mode_ == Mode::Split) panLocked(r.ox, r.oy, action);
+        else if (mode_ == Mode::Pip) dragPipLocked(r.ox, r.oy, action);
         break;
     case Target::Ui:
         handleUiTouchLocked(r);
@@ -689,10 +687,11 @@ bool UiController::pinchLocked(const TouchFrame& f) {
         return true;
     }
     // start (full-screen camera): second finger down while the first one is on the camera picture -> pinch zoom
-    if (raw == 5 && pts.size() >= 2 && (mode_ == Mode::FullCam || mode_ == Mode::Split) && !zone_edit_ && camera_ && !Menu::page(menu_.screen())
+    if (raw == 5 && pts.size() >= 2 && (mode_ == Mode::FullCam || mode_ == Mode::Split) && camera_ && !Menu::page(menu_.screen())
         && router_.currentTarget() == Target::Camera) {
         double d = dist(pts[0], pts[1]);
         if (d < 12) return false;
+        if (view_drag_) { view_drag_ = false; saveLaterLocked(); }     // a second finger ends a visible-part drag where it is
         pinch_ = Pinch::Active; pinch_zoom_ = true; pinch_d0_ = d; pinch_f0_ = prefs_.cam_zoom; zoomg_ = ZoomGesture::None;
         router_.cancel();
         std::cout << "[Ui] camera pinch start (zoom " << prefs_.cam_zoom << ")" << std::endl;
@@ -759,8 +758,18 @@ void UiController::zoomApplyLocked() {
     const int64_t now = nowMs();
     if (now - zoom_apply_ms_ >= 60) { zoom_apply_ms_ = now; zoom_dirty_ = false; applyLayoutOnlyLocked(); } else zoom_dirty_ = true;
 }
+bool UiController::viewPanOnLocked() const {
+    return (mode_ == Mode::Split || mode_ == Mode::FullCam) && prefs_.cam_zoom <= 1.01 && layout_.camera.live && !layout_.camera.rect.empty()
+        && coverTrim(mode_, prefs_, vw_, vh_, cfg_.camera_width, cfg_.camera_height).axis != 0;
+}
+// Camera pane, one finger. Zoomed: the drag pans the zoomed view (as before). Trimmed to cover its pane (Split with cover, full-screen Fill) and not zoomed:
+// once the finger has moved past the slop the drag chooses the visible part, the picture following the finger 1:1 (finger down = more of the top). Only the
+// crop offset changes (its size stays), applied at most every 60 ms like the zoom; the final value is applied and saved on release. A tap stays a tap (it
+// woke the bar / window buttons on the way in); two taps within 350 ms re-centre the picture.
 void UiController::panLocked(int ox, int oy, int action) {
-    if (action == 0) { zoomg_ = ZoomGesture::Pan; zpan_x_ = ox; zpan_y_ = oy; return; }
+    const int64_t now = nowMs();
+    const int slop = std::max(16, (int)std::lround(16.0 * vh_ / 720.0));     // 16 px at 720 lines, 24 at 1080
+    if (action == 0) { zoomg_ = ZoomGesture::Pan; zpan_x_ = zpan_sx_ = ox; zpan_y_ = zpan_sy_ = oy; zpan_down_ms_ = now; view_drag_ = false; return; }
     if (zoomg_ != ZoomGesture::Pan) return;
     if (action == 2 && prefs_.cam_zoom > 1.01 && layout_.camera.rect.w > 0 && layout_.camera.rect.h > 0) {
         const double z = prefs_.cam_zoom;       // dragging the picture right moves the view left; one pane width = 1/z of the zoom area
@@ -768,9 +777,38 @@ void UiController::panLocked(int ox, int oy, int action) {
         prefs_.cam_cy = std::clamp(prefs_.cam_cy - (double)(oy - zpan_y_) / (layout_.camera.rect.h * z), 0.0, 1.0);
         zpan_x_ = ox; zpan_y_ = oy;
         zoomApplyLocked();
+    } else if (action == 2 && (view_drag_ || viewPanOnLocked())) {
+        if (!view_drag_) {
+            if (std::abs(ox - zpan_sx_) <= slop && std::abs(oy - zpan_sy_) <= slop) return;          // a tap / wobble is not a drag
+            view_drag_ = true; zpan_x_ = ox; zpan_y_ = oy; cam_tap_ms_ = -1000000;                 // starts here (no jump by the slop); a drag is never half a double-tap
+            return;
+        }
+        const CoverTrim t = coverTrim(mode_, prefs_, vw_, vh_, cfg_.camera_width, cfg_.camera_height);
+        const Rect& cr = layout_.camera.rect;
+        if (t.axis == 2 && cr.h > 0 && t.excess > 1e-6) prefs_.cam_pan_y = std::clamp(panFrac(prefs_.cam_pan_y) - (double)(oy - zpan_y_) / (cr.h * t.excess), 0.0, 1.0);
+        else if (t.axis == 1 && cr.w > 0 && t.excess > 1e-6) prefs_.cam_pan_x = std::clamp(panFrac(prefs_.cam_pan_x) - (double)(ox - zpan_x_) / (cr.w * t.excess), 0.0, 1.0);
+        zpan_x_ = ox; zpan_y_ = oy;
+        zoomApplyLocked();
     } else if (action == 1) {
         zoomg_ = ZoomGesture::None;
+        if (view_drag_) {
+            view_drag_ = false; zoom_dirty_ = false; zoom_apply_ms_ = now;
+            applyLayoutOnlyLocked();                                                                    // the final position, not the last throttled step
+            saveLaterLocked();
+            const bool x = coverTrim(mode_, prefs_, vw_, vh_, cfg_.camera_width, cfg_.camera_height).axis == 1;
+            char b[96]; std::snprintf(b, sizeof b, "[Ui] camera view moved: %s=%.2f (saved)", x ? "pan_x" : "pan_y", x ? prefs_.cam_pan_x : prefs_.cam_pan_y);
+            std::cout << b << std::endl;
+            return;
+        }
         if (prefs_.cam_zoom > 1.01) saveLaterLocked();
+        if (viewPanOnLocked() && std::abs(ox - zpan_sx_) <= slop && std::abs(oy - zpan_sy_) <= slop) {   // a plain tap
+            if (zpan_down_ms_ - cam_tap_ms_ <= 350 && std::abs(ox - cam_tap_x_) <= 3 * slop && std::abs(oy - cam_tap_y_) <= 3 * slop) {
+                cam_tap_ms_ = -1000000;
+                prefs_.cam_pan_x = prefs_.cam_pan_y = 0.5;
+                zoom_dirty_ = false; zoom_apply_ms_ = now; applyLayoutOnlyLocked(); saveLaterLocked();
+                std::cout << "[Ui] camera view centered" << std::endl;
+            } else { cam_tap_ms_ = now; cam_tap_x_ = ox; cam_tap_y_ = oy; }
+        }
     }
 }
 
@@ -780,14 +818,10 @@ void UiController::handleUiTouchLocked(const Routed& r) {
     if (r.action == Action::Down) {
         pressed_ui_ = r.ui_id;
         menu_.setPressed(r.ui_id);
-        if (r.ui_id == ID_ZONE_CANVAS) menu_.zoneDrag(r.ox, r.oy, true, m);
         renderOverlayLocked();
-    } else if (r.action == Action::Move) {
-        if (r.ui_id == ID_ZONE_CANVAS) { menu_.zoneDrag(r.ox, r.oy, false, m); renderOverlayLocked(); }
-    } else {  // Up
+    } else if (r.action == Action::Up) {
         int id = pressed_ui_; pressed_ui_ = ID_NONE;
         menu_.setPressed(ID_NONE);
-        if (r.ui_id == ID_ZONE_CANVAS) { menu_.zoneDrag(r.ox, r.oy, false, m); renderOverlayLocked(); return; }
         bool inside = false;                              // activate only if released on the same button
         for (const auto& b : menu_.buttons()) if (b.id == id && b.rect.contains(r.ox, r.oy)) inside = true;
         if (id == r.ui_id && inside) applyIntentLocked(menu_.activate(id, m));
@@ -829,7 +863,7 @@ void UiController::applyIntentLocked(const Intent& it) {
     case Intent::SetDbgDriving: prefs_.dbg_driving = it.i; save = true; break;
 #endif
     case Intent::SetDbgNight: prefs_.dbg_night = it.i; save = true; break;
-    case Intent::ResetCamView: prefs_.cam_zoom = 1.0; prefs_.cam_cx = prefs_.cam_cy = 0.5; save = true; break;
+    case Intent::ResetCamView: prefs_.cam_zoom = 1.0; prefs_.cam_cx = prefs_.cam_cy = 0.5; prefs_.cam_pan_x = prefs_.cam_pan_y = 0.5; save = true; break;
     case Intent::SetCorner: prefs_.pip_corner = (Corner)it.i; cornerPos(prefs_.pip_corner, prefs_.pip_px, prefs_.pip_py); save = true; break;
     case Intent::SetSize: prefs_.pip_size = (PipSize)it.i; prefs_.pip_frac = pipWidthFraction(prefs_.pip_size); save = true; break;
     case Intent::SetSplit: prefs_.split_ratio = it.d; save = true; break;
@@ -838,6 +872,7 @@ void UiController::applyIntentLocked(const Intent& it) {
     case Intent::SetExpHwDecode: prefs_.exp_hw_decode = it.i != 0; save = true; std::cout << "[Ui] USER SET: hardware video decode " << (prefs_.exp_hw_decode ? "on" : "off") << " (Experimental)" << std::endl; break;
     case Intent::SetExpHomeWifi: prefs_.exp_home_wifi = it.i != 0; save = true; std::cout << "[Ui] USER SET: home wi-fi link while driving " << (prefs_.exp_home_wifi ? "on" : "off") << " (takes effect at the next start)" << std::endl; break;
     case Intent::SetGpsSource: prefs_.gps_source = it.i ? 1 : 0; save = true; if (gps_sink_) gps_sink_(prefs_.gps_source); std::cout << "[Ui] USER SET: GPS source " << (it.i ? "phone" : "vehicle") << " (next phone connection)" << std::endl; break;
+    case Intent::SetExpHwEncode: prefs_.exp_hw_encode = it.i != 0; save = true; std::cout << "[Ui] USER SET: hardware video encode " << (prefs_.exp_hw_encode ? "on" : "off") << " (Experimental, next bridge start)" << std::endl; break;
     case Intent::SetExpSplitCover: prefs_.exp_split_cover = it.i != 0; save = true; applyLayoutOnlyLocked(); std::cout << "[Ui] USER SET: full-width camera in Split " << (prefs_.exp_split_cover ? "on" : "off") << std::endl; break;
     case Intent::SetExpWakeZone: prefs_.exp_wake_zone = it.i != 0; save = true; std::cout << "[Ui] USER SET: bar wakes from the top only " << (prefs_.exp_wake_zone ? "on" : "off") << std::endl; break;
     case Intent::BtForget:
@@ -847,16 +882,16 @@ void UiController::applyIntentLocked(const Intent& it) {
             if (bt_sink_) bt_sink_(1, d.addr);
         }
         break;
+    case Intent::BtPair:
+        std::cout << "[Ui] USER: pair a phone (phone radio visible for pairing)" << (bt_sink_ ? "" : " - no Bluetooth, nothing done") << std::endl;
+        if (bt_sink_) bt_sink_(3, std::string());
+        break;
     case Intent::BtReset:
         std::cout << "[Ui] USER: reset bluetooth" << (bt_sink_ ? "" : " - no Bluetooth, nothing done") << std::endl;
         if (bt_sink_) bt_sink_(2, std::string());
         break;
     case Intent::SetTheme: prefs_.theme = std::clamp(it.i, 0, 2); save = true; std::cout << "[Ui] appearance: " << (it.i == 0 ? "auto" : it.i == 1 ? "dark" : "light") << std::endl; break;
     case Intent::SetAutoCam: prefs_.auto_cam_reverse = it.i != 0; save = true; break;
-    case Intent::ResetRoi: prefs_.roi = Roi(); zone_edit_ = false; save = true; break;
-    case Intent::SaveRoi: prefs_.roi = it.roi; zone_edit_ = false; save = true; break;
-    case Intent::BeginZoneEdit: zone_edit_ = true; break;
-    case Intent::EndZoneEdit: zone_edit_ = false; break;
     default: break;
     }
     if (save) saveLaterLocked();
@@ -937,19 +972,17 @@ void UiController::commandLocked(const std::string& line, bool& save, bool& ok) 
     else if (c == "mirror") { prefs_.cam_mirror = (a == "1"); save = true; }
     else if (c == "flip") { prefs_.cam_flip = (a == "1"); save = true; }
     else if (c == "zoom") { try { prefs_.cam_zoom = finiteOr(std::stod(a), 1.0, 4.0, prefs_.cam_zoom); save = true; } catch (...) { ok = false; } }
-    else if (c == "zoomreset") { prefs_.cam_zoom = 1.0; prefs_.cam_cx = prefs_.cam_cy = 0.5; save = true; }
+    else if (c == "zoomreset") { prefs_.cam_zoom = 1.0; prefs_.cam_cx = prefs_.cam_cy = 0.5; prefs_.cam_pan_x = prefs_.cam_pan_y = 0.5; save = true; }
+    else if (c == "campan") {                               // campan Y [X] | campan reset
+        if (a == "reset") { prefs_.cam_pan_x = prefs_.cam_pan_y = 0.5; save = true; }
+        else { try { prefs_.cam_pan_y = finiteOr(std::stod(a), 0.0, 1.0, prefs_.cam_pan_y); std::string b; if (is >> b) prefs_.cam_pan_x = finiteOr(std::stod(b), 0.0, 1.0, prefs_.cam_pan_x); save = true; } catch (...) { ok = false; } }
+    }
     else if (c == "corner") { Corner x; if ((ok = parseCorner(a, x))) { prefs_.pip_corner = x; cornerPos(x, prefs_.pip_px, prefs_.pip_py); save = true; } }
     else if (c == "size") { PipSize x; if ((ok = parseSize(a, x))) { prefs_.pip_size = x; prefs_.pip_frac = pipWidthFraction(x); save = true; }
                             else { try { double f = std::stod(a); prefs_.pip_frac = finiteOr(f, kPipMinFrac, kPipMaxFrac, prefs_.pip_frac); prefs_.pip_size = nearestPipSize(prefs_.pip_frac); ok = true; save = true; } catch (...) {} } }
     else if (c == "split") { try { double x = std::stod(a); prefs_.split_ratio = (std::isfinite(x) && x <= 0.0) ? 0.0 : finiteOr(x, 0.25, 0.75, prefs_.split_ratio); save = true; } catch (...) { ok = false; } }
     else if (c == "autocam") { prefs_.auto_cam_reverse = (a == "1"); save = true; }
     else if (c == "theme") { if (a == "auto") prefs_.theme = 0; else if (a == "dark") prefs_.theme = 1; else if (a == "light") prefs_.theme = 2; else ok = false; save = ok; }
-    else if (c == "roi") {
-        if (a == "reset") prefs_.roi = Roi();
-        else { double x, y, w, h; std::istringstream r(line.substr(line.find("roi") + 3));
-               if ((ok = static_cast<bool>(r >> x >> y >> w >> h))) { prefs_.roi = {x, y, w, h}; prefs_.roi.clamp(); } }
-        save = ok;
-    }
     else if (c == "phone") phone_ = (a == "1");
     else if (c == "camera") camera_ = (a == "1");
     else if (c == "moving") moving_ = (a == "1");
@@ -992,15 +1025,23 @@ void UiController::zoomLagTickLocked(int64_t now) {
     if (now - zoom_lag_since_ms_ < (int64_t)cfg_.cam_zoom_lag_reset_hold_s * 1000) return;
     std::cout << "[Ui] camera view reset: the picture was " << lag << " ms behind for " << cfg_.cam_zoom_lag_reset_hold_s << " s with the camera zoomed (zoom "
               << prefs_.cam_zoom << ", centre " << prefs_.cam_cx << "," << prefs_.cam_cy << "): zoom cleared and saved so the pipeline (or its restart) runs unzoomed" << std::endl;
-    prefs_.cam_zoom = 1.0; prefs_.cam_cx = prefs_.cam_cy = 0.5; zoom_lag_since_ms_ = 0; ++zoom_lag_resets_;
+    prefs_.cam_zoom = 1.0; prefs_.cam_cx = prefs_.cam_cy = 0.5; prefs_.cam_pan_x = prefs_.cam_pan_y = 0.5; zoom_lag_since_ms_ = 0; ++zoom_lag_resets_;
     saveLaterLocked(); applyLocked();
 }
 void UiController::loop() {
     ::mkdir("/run/aa-bridge", 0755);
     ::unlink(cfg_.control_fifo.c_str());
     int fd = -1;
-    if (::mkfifo(cfg_.control_fifo.c_str(), 0666) == 0) fd = ::open(cfg_.control_fifo.c_str(), O_RDWR | O_NONBLOCK);   // O_RDWR: no EOF when writers close
+    // Private to the bridge's own user (root): mode 0600 set explicitly on the open fd (whatever the umask), owner checked.
+    if (::mkfifo(cfg_.control_fifo.c_str(), 0600) == 0) fd = ::open(cfg_.control_fifo.c_str(), O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);   // O_RDWR: no EOF when writers close
     else std::cerr << "[Ui] cannot create control fifo " << cfg_.control_fifo << std::endl;
+    if (fd >= 0) {
+        struct stat st{};
+        if (::fchmod(fd, 0600) != 0 || ::fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != ::geteuid() || (st.st_mode & 0777) != 0600) {
+            std::cerr << "[Ui] control fifo " << cfg_.control_fifo << " is not a private fifo of ours; not used" << std::endl;
+            ::close(fd); fd = -1;
+        }
+    }
     std::string buf;
     while (run_) {
         if (fd >= 0) {
@@ -1045,10 +1086,10 @@ void UiController::writeStatusLocked() {
     const Prefs& p = prefs_;
     f << "{\"mode\":\"" << modeName(mode_) << "\",\"start_mode\":\"" << modeName(p.start_mode) << "\",\"phone\":" << (phone_ ? "true" : "false")
       << ",\"camera\":" << (camera_ ? "true" : "false") << ",\"moving\":" << (moving_ ? "true" : "false")
-      << ",\"menu\":\"" << (menu_.screen() == Screen::Hidden ? "hidden" : menu_.screen() == Screen::Home ? "home" : menu_.screen() == Screen::Settings ? "settings" : menu_.screen() == Screen::Debug ? "debug" : menu_.screen() == Screen::Experimental ? "experimental" : menu_.screen() == Screen::Connections ? "connections" : "zone") << "\""
+      << ",\"menu\":\"" << (menu_.screen() == Screen::Hidden ? "hidden" : menu_.screen() == Screen::Home ? "home" : menu_.screen() == Screen::Settings ? "settings" : menu_.screen() == Screen::Debug ? "debug" : menu_.screen() == Screen::Experimental ? "experimental" : "connections") << "\""
       << ",\"touch\":[" << touch_w_ << "," << touch_h_ << "],\"pip_corner\":\"" << cornerName(p.pip_corner) << "\",\"pip_size\":\"" << sizeName(p.pip_size)
       << "\",\"split_ratio\":" << p.split_ratio << ",\"auto_cam_reverse\":" << (p.auto_cam_reverse ? "true" : "false")
-      << ",\"roi\":[" << p.roi.x << "," << p.roi.y << "," << p.roi.w << "," << p.roi.h << "]}\n";
+      << ",\"cam_pan\":[" << p.cam_pan_x << "," << p.cam_pan_y << "]}\n";
     f.close();
     ::rename(tmp.c_str(), cfg_.status_path.c_str());
 }
@@ -1082,6 +1123,7 @@ bool UiController::loadPrefs(const std::string& path, Prefs& p) {
             else if (k == "split_drag") p.split_drag = v == "1";
             else if (k == "exp_hd_calling") p.exp_hd_calling = std::clamp(std::stoi(v), 0, 2);
             else if (k == "exp_hw_decode") p.exp_hw_decode = (v == "1");
+            else if (k == "exp_hw_encode") p.exp_hw_encode = (v == "1");
             else if (k == "exp_home_wifi") p.exp_home_wifi = (v == "1");
             else if (k == "gps_source") p.gps_source = (v == "1") ? 1 : 0;
             else if (k == "exp_wake_zone") p.exp_wake_zone = (v == "1");
@@ -1093,7 +1135,9 @@ bool UiController::loadPrefs(const std::string& path, Prefs& p) {
             else if (k == "cam_flip") p.cam_flip = (v == "1");
             else if (k == "cam_zoom") p.cam_zoom = finiteOr(std::stod(v), 1.0, 4.0, p.cam_zoom);
             else if (k == "cam_center") { std::istringstream r(v); double a = 0.5, b = 0.5; if (r >> a >> b) { p.cam_cx = finiteOr(a, 0, 1, 0.5); p.cam_cy = finiteOr(b, 0, 1, 0.5); } }
-            else if (k == "roi") { std::istringstream r(v); Prefs t = p; if ((r >> t.roi.x >> t.roi.y >> t.roi.w >> t.roi.h) && std::isfinite(t.roi.x) && std::isfinite(t.roi.y) && std::isfinite(t.roi.w) && std::isfinite(t.roi.h)) { p.roi = t.roi; p.roi.clamp(); } }
+            else if (k == "cam_pan_x") p.cam_pan_x = finiteOr(std::stod(v), 0.0, 1.0, p.cam_pan_x);
+            else if (k == "cam_pan_y") p.cam_pan_y = finiteOr(std::stod(v), 0.0, 1.0, p.cam_pan_y);
+            // "roi=" (the camera safe zone, removed): files written before still carry it; it is ignored like any unknown key
         } catch (...) {}
     }
     return true;
@@ -1105,10 +1149,9 @@ bool UiController::savePrefs(const std::string& path, const Prefs& p) {
       if (!f) return false;
       f << "# written by aa-bridge UI\nstart_mode=" << modeName(p.start_mode) << "\npip_corner=" << cornerName(p.pip_corner)
         << "\npip_px=" << p.pip_px << "\npip_py=" << p.pip_py << "\npip_size=" << sizeName(p.pip_size) << "\npip_frac=" << p.pip_frac << "\nsplit_h=" << p.split_ratio << "\nauto_cam_reverse=" << (p.auto_cam_reverse ? 1 : 0)
-        << "\nroi=" << p.roi.x << " " << p.roi.y << " " << p.roi.w << " " << p.roi.h
         << "\ndbg_gear=" << p.dbg_gear << "\ndbg_driving=" << p.dbg_driving << "\ndbg_night=" << p.dbg_night << "\nstart_settings=" << (p.start_settings ? 1 : 0) << "\nstart_last=" << (p.start_last ? 1 : 0) << "\nlast_mode=" << modeName(p.last_mode) << "\ncam_fill=" << (p.cam_fill ? 1 : 0) << "\ncam_mirror=" << (p.cam_mirror ? 1 : 0) << "\ncam_flip=" << (p.cam_flip ? 1 : 0)
-        << "\ncam_zoom=" << p.cam_zoom << "\ncam_center=" << p.cam_cx << " " << p.cam_cy << "\ntheme=" << p.theme << "\nsplit_drag=" << (p.split_drag ? 1 : 0)
-        << "\nexp_hd_calling=" << p.exp_hd_calling << "\nexp_hw_decode=" << (p.exp_hw_decode ? 1 : 0) << "\nexp_home_wifi=" << (p.exp_home_wifi ? 1 : 0) << "\ngps_source=" << p.gps_source << "\nexp_wake_zone=" << (p.exp_wake_zone ? 1 : 0) << "\nexp_split_cover=" << (p.exp_split_cover ? 1 : 0) << "\n"; }
+        << "\ncam_zoom=" << p.cam_zoom << "\ncam_center=" << p.cam_cx << " " << p.cam_cy << "\ncam_pan_x=" << p.cam_pan_x << "\ncam_pan_y=" << p.cam_pan_y << "\ntheme=" << p.theme << "\nsplit_drag=" << (p.split_drag ? 1 : 0)
+        << "\nexp_hd_calling=" << p.exp_hd_calling << "\nexp_hw_decode=" << (p.exp_hw_decode ? 1 : 0) << "\nexp_hw_encode=" << (p.exp_hw_encode ? 1 : 0) << "\nexp_home_wifi=" << (p.exp_home_wifi ? 1 : 0) << "\ngps_source=" << p.gps_source << "\nexp_wake_zone=" << (p.exp_wake_zone ? 1 : 0) << "\nexp_split_cover=" << (p.exp_split_cover ? 1 : 0) << "\n"; }
     // Durable replace: the data must be on the card BEFORE the rename, otherwise a power cut right after a settings change can leave a
     // renamed-but-empty prefs file (all settings lost). Then the directory entry is synced too.
     { int fd = ::open(tmp.c_str(), O_RDONLY); if (fd >= 0) { ::fsync(fd); ::close(fd); } }

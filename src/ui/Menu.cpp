@@ -26,7 +26,7 @@ static const Menu::Pal kLight{
     hex(0x9AA3B2), hex(0x3A4352), hex(0x2F80FF), hex(0x1F63D6), hex(0x2F6BFF), hex(0x2EA866), hex(0xFFFFFF), hex(0xF2B53A), hex(0x1E1500), hex(0xE5484D),
     hex(0xFBE3E4), hex(0xB4232A), hex(0xA0585C), hex(0xFFE0E1), hex(0xF6F7F9, 242), hex(0x141A26, 204), hex(0xFFFFFF), hex(0x000000, 110)};
 
-enum Icon { ICON_NONE, ICON_AA, ICON_CAM, ICON_SPLIT, ICON_PIP, ICON_GEAR, ICON_MAX, ICON_CLOSE, ICON_FIT, ICON_FILL, ICON_MIRROR, ICON_FLIP, ICON_ZOOM, ICON_ZONE, ICON_PRECOND, ICON_RESET, ICON_ENERGY,
+enum Icon { ICON_NONE, ICON_AA, ICON_CAM, ICON_SPLIT, ICON_PIP, ICON_GEAR, ICON_MAX, ICON_CLOSE, ICON_FIT, ICON_FILL, ICON_MIRROR, ICON_FLIP, ICON_ZOOM, ICON_PRECOND, ICON_RESET, ICON_ENERGY,
             ICON_CHEV, ICON_CHECK, ICON_BANG };
 enum Style { ST_BUTTON = 0, ST_SEGMENT, ST_PANE, ST_TILE, ST_CHIP, ST_HEADER, ST_ROW, ST_TOGGLE, ST_DANGER, ST_XBTN, ST_DANGER_SM };   // ST_DANGER_SM: one-line two-tap button inside a list row
 
@@ -56,7 +56,7 @@ static const Canvas& meas() { static Canvas c(1, 1); return c; }
 // Which layers carry content
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 bool Menu::needsPanel(const Model& m) const {
-    if (page(screen_) || screen_ == Screen::ZoneEdit) return true;
+    if (page(screen_)) return true;
     const Layout& L = m.layout;
     if ((L.phone.visible && !L.phone.live && !m.base_art) || (L.camera.visible && !L.camera.live)) return true;   // placeholder art in the overlay somewhere
     return m.mode != Mode::FullAA;                                                                   // camera bar / window buttons / Energy page
@@ -96,17 +96,16 @@ void Menu::build(const Model& m, int64_t now) {
             add(ID_PANE_MAX, {grp.x, grp.y, sz, sz}, "", 0, false, true, ICON_MAX, ST_PANE);
             add(ID_PANE_CLOSE, {grp.x + sz + gp, grp.y, sz, sz}, "", 0, false, true, ICON_CLOSE, ST_PANE);
         }
-        // ---- full-screen camera bar: three toggles | two actions ----
+        // ---- full-screen camera bar: three toggles | one action ----
         if (m.mode == Mode::FullCam) {
             const Prefs& p = m.prefs;
-            const int mg = G(16, 12), gp = 8, div = G(16, 12), n = 5, cw = (W_ - 2 * mg - (n - 1) * gp - div) / n, ch = G(88, 76), y = H_ - G(20, 16) - ch;
-            const bool zoomed = p.cam_zoom > 1.01;
+            const int mg = G(16, 12), gp = 8, div = G(16, 12), n = 4, cw = (W_ - 2 * mg - (n - 1) * gp - div) / n, ch = G(88, 76), y = H_ - G(20, 16) - ch;
+            const bool moved = p.cam_zoom > 1.01 || (p.cam_fill && (std::fabs(p.cam_pan_x - 0.5) > 0.01 || std::fabs(p.cam_pan_y - 0.5) > 0.01));   // zoomed, or a filled picture dragged off centre
             struct C { int id; const char* l; int ic; bool sel, en; } cs[n] = {
                 {ID_CAM_FIT, p.cam_fill ? "Fill screen" : "Fit", p.cam_fill ? ICON_FILL : ICON_FIT, p.cam_fill, true},
                 {ID_CAM_MIRROR, "Mirror", ICON_MIRROR, p.cam_mirror, true},
                 {ID_CAM_FLIP, "Flip", ICON_FLIP, p.cam_flip, true},
-                {ID_CAM_RESET, "Reset view", ICON_RESET, false, zoomed},
-                {ID_CAM_ZONE, "Safe zone", ICON_ZONE, !p.roi.full(), m.camera}};
+                {ID_CAM_RESET, "Reset view", ICON_RESET, false, moved}};
             for (int i = 0; i < n; ++i) add(cs[i].id, {mg + i * (cw + gp) + (i >= 3 ? div : 0), y, cw, ch}, cs[i].l, fLabel(), cs[i].sel, cs[i].en, cs[i].ic, ST_CHIP);
         }
         // ---- split divider grip ----
@@ -124,14 +123,6 @@ void Menu::build(const Model& m, int64_t now) {
     } else if (page(screen_)) {
         add(ID_NONE, {0, 0, W_, H_}, "", 0, false, true);                      // opaque page: swallows every touch that hits nothing else
         pagePass(m, nullptr);
-    } else {  // ZoneEdit
-        const int gap = 16;
-        add(ID_ZONE_CANVAS, {0, 0, W_, H_}, "", 0, false, true);
-        const int bh = G(68, 56), w = std::min(G(260, 200), (W_ - 48 - 2 * gap) / 3), tot = 3 * w + 2 * gap, x0 = (W_ - tot) / 2, y = H_ - G(28, 20) - bh;
-        bool valid = zone_has_ && (zx1_ - zx0_) >= S(24) && (zy1_ - zy0_) >= S(24);
-        add(ID_ZONE_CANCEL, {x0, y, w, bh}, "Cancel", fBody(), false, true);
-        add(ID_ZONE_RESET, {x0 + w + gap, y, w, bh}, "Full frame", fBody(), false, true);
-        add(ID_ZONE_SAVE, {x0 + 2 * (w + gap), y, w, bh}, "Save", fBody(), valid, valid);
     }
     for (const auto& wd : widgets_) buttons_.push_back({wd.id, wd.r});
 }
@@ -240,41 +231,37 @@ void Menu::pagePass(const Model& m, Canvas* c) {
         auto on = [&](Mode md) { return !sl && !ss && p.start_mode == md; };
         block("Start on", "What the screen shows when the vehicle starts.", {{ID_START_AA, "Android", on(Mode::FullAA), true}, {ID_START_CAM, "Camera", on(Mode::FullCam), true},
             {ID_START_PIP, "Window", on(Mode::Pip), true}, {ID_START_SPLIT, "Split", on(Mode::Split), true}, {ID_START_LAST, "Last", sl, true}});
-        block("Split: phone share", m.split_drag_enabled ? "How much of the screen the phone gets in Split. Drag the divider for any other size." : "How much of the screen the phone gets in Split.",
+        const std::string splitHint = m.split_drag_enabled ? "How much of the screen the phone gets in Split. Drag the divider for any other size." : "How much of the screen the phone gets in Split.";
+        block("Split: phone share", splitHint,
             {{ID_SPLIT_33, "1/3", std::fabs(p.split_ratio - 0.33) < 0.04, true}, {ID_SPLIT_50, "1/2", std::fabs(p.split_ratio - 0.5) < 0.04, true}, {ID_SPLIT_67, "2/3", std::fabs(p.split_ratio - 0.67) < 0.04, true}});
-        block("GPS source", H_ >= 1000 ? "Position Android Auto navigates with. Applies at the next phone connection." : "",   // the short window has no room for the hints of the two self-explanatory rows
-            {{ID_GPS_VEHICLE, "Vehicle", p.gps_source == 0, true}, {ID_GPS_PHONE, "Phone", p.gps_source == 1, true}});
-        block("Appearance", H_ >= 1000 ? "Auto follows the vehicle's day and night mode." : "", {{ID_THEME_AUTO, "Auto", p.theme == 0, true}, {ID_THEME_DARK, "Dark", p.theme == 1, true}, {ID_THEME_LIGHT, "Light", p.theme == 2, true}});
-        {   // chevron row: Camera safe zone -> the zone editor. With a zone set, a "Clear" button sits at the right end of the row.
-            y += blk;
-            const bool zone = !p.roi.full();
-            const std::string val = !m.camera ? "No camera" : zone ? "Custom" : "Full frame";
-            const int chev = G(28, 24), clearW = zone ? 16 + ms.textWidth("Clear", fl) + 32 : 0;
-            const int rightW = ms.textWidth(val, fl) + 16 + chev + (zone ? clearW + 16 : 0);
-            const Rect row = listRow(true, "Camera safe zone", "The part of the picture that always stays visible.", rightW, m.camera);
-            add(ID_ZONE_EDIT, row, "", 0, false, m.camera, ICON_NONE, ST_ROW);
-            int rx = W_ - mx;
-            if (zone) { rx -= clearW; add(ID_ZONE_RESET, {rx, row.y + (row.h - bh) / 2, clearW, bh}, "Clear", fl, false, true, ICON_NONE, ST_BUTTON); rx -= 16; }
-            if (c) {
-                drawIcon(*c, ICON_CHEV, {rx - chev, row.y + (row.h - chev) / 2, chev, chev}, P_->dim);
-                const int vw = ms.textWidth(val, fl); c->text(rx - chev - 16 - vw, row.y + row.h / 2, val, fl, P_->dim);
-            }
+        // The hints of the two self-explanatory rows are shown only when they fit with room to spare above the footer (measured, never shortened): on a
+        // short window the Appearance hint is left out first, then the GPS one.
+        std::string gpsHint = "Position Android Auto navigates with. Applies at the next phone connection.", lookHint = "Auto follows the vehicle's day and night mode.";
+        {
+            auto blockH = [&](const std::string& hint) { return blk + lh(fb) + segT + bh + (hint.empty() ? 0 : hintT + (int)wrap(ms, hint, fl, cw).size() * lh(fl)); };
+            const int room = H_ - G(56, 48) - G(48, 32) - y;                                // the footer band, and at least G(48, 32) px kept free above it
+            if (blockH(gpsHint) + blockH(lookHint) > room) lookHint.clear();
+            if (blockH(gpsHint) + blockH(lookHint) > room) gpsHint.clear();
         }
+        block("GPS source", gpsHint, {{ID_GPS_VEHICLE, "Vehicle", p.gps_source == 0, true}, {ID_GPS_PHONE, "Phone", p.gps_source == 1, true}});
+        block("Appearance", lookHint, {{ID_THEME_AUTO, "Auto", p.theme == 0, true}, {ID_THEME_DARK, "Dark", p.theme == 1, true}, {ID_THEME_LIGHT, "Light", p.theme == 2, true}});
         footLeft = {"Changes apply right away.", ""};
         footRight = m.build;
     } else if (experimental) {
-        block("HD calling", "Wideband (mSBC) call audio. Probe only logs. Applies at the next connection.",
+        // The 720-line window gets one-line hints (7 rows must fit without scrolling); the tall window keeps the full ones.
+        block("HD calling", compact ? "Wideband call audio. Probe only logs." : "Wideband (mSBC) call audio. Probe only logs. Applies at the next connection.",
             {{ID_EXP_HD_OFF, "Off", p.exp_hd_calling == 0, true}, {ID_EXP_HD_PROBE, "Probe", p.exp_hd_calling == 1, true}, {ID_EXP_HD_ON, "On", p.exp_hd_calling == 2, true}});
         y += blk;
-        struct T { const char* name; const char* hint; bool on; int idOff, idOn; } ts[] = {
-            {"Hardware video decode", "Less CPU at 1080p. Applies after Restart bridge in Debug.", p.exp_hw_decode, ID_EXP_HWDEC_OFF, ID_EXP_HWDEC_ON},
-            {"Home Wi-Fi link while driving", "Keeps the home network link while moving (shares the phone's radio). Off: parked only.", p.exp_home_wifi, ID_EXP_HOMEWIFI_OFF, ID_EXP_HOMEWIFI_ON},
-            {"Split divider drag", "Drag the line between the panes.", p.split_drag, ID_DBG_SPLITDRAG_OFF, ID_DBG_SPLITDRAG_ON},
-            {"Full-width camera in Split", "The camera fills its half of Split instead of showing bars.", p.exp_split_cover, ID_EXP_SPLITCOVER_OFF, ID_EXP_SPLITCOVER_ON},
-            {"Bar wakes from the top only", "Tap the top center of the screen for the control bar. Other taps go to Android Auto only.", p.exp_wake_zone, ID_EXP_WAKEZONE_OFF, ID_EXP_WAKEZONE_ON}};
+        struct T { const char* name; const char* hint; const char* shortHint; bool on; int idOff, idOn; } ts[] = {
+            {"Hardware video encode", "About half the CPU at 1080p. Applies after Restart bridge in Debug.", "Half the CPU. After Restart bridge.", p.exp_hw_encode, ID_EXP_HWENC_OFF, ID_EXP_HWENC_ON},
+            {"Hardware video decode", "Less CPU at 1080p. Applies after Restart bridge in Debug.", "Less CPU. After Restart bridge.", p.exp_hw_decode, ID_EXP_HWDEC_OFF, ID_EXP_HWDEC_ON},
+            {"Home Wi-Fi link while driving", "Keeps the home network link while moving (shares the phone's radio). Off: parked only.", "Off: parked only.", p.exp_home_wifi, ID_EXP_HOMEWIFI_OFF, ID_EXP_HOMEWIFI_ON},
+            {"Split divider drag", "Drag the line between the panes.", "Drag the line between the panes.", p.split_drag, ID_DBG_SPLITDRAG_OFF, ID_DBG_SPLITDRAG_ON},
+            {"Full-width camera in Split", "The camera fills its half of Split instead of showing bars.", "No bars around the camera.", p.exp_split_cover, ID_EXP_SPLITCOVER_OFF, ID_EXP_SPLITCOVER_ON},
+            {"Bar wakes from the top only", "Tap the top center of the screen for the control bar. Other taps go to Android Auto only.", "Tap the top center for the bar.", p.exp_wake_zone, ID_EXP_WAKEZONE_OFF, ID_EXP_WAKEZONE_ON}};
         bool first = true;
         for (const auto& t : ts) {   // the whole row is the hit target; a tap asks for the opposite state
-            const Rect row = listRow(first, t.name, t.hint, 64, true); first = false;
+            const Rect row = listRow(first, t.name, compact ? t.shortHint : t.hint, 64, true); first = false;
             add(t.on ? t.idOff : t.idOn, row, "", 0, t.on, true, ICON_NONE, ST_TOGGLE);
         }
         footLeft = {"Experiments can be switched off here at any time.", "Experiments can be switched off any time.", ""};
@@ -290,7 +277,17 @@ void Menu::pagePass(const Model& m, Canvas* c) {
             const int textH = lh(fb) + (hl.empty() ? 0 : 4 + (int)hl.size() * lh(fl));
             return std::max(62, textH + 2 * pad) + 2;
         };
-        Row radio{m.bt_phone_radio.empty() ? std::string("Phone radio") : m.bt_phone_radio, "Phones pair with this name. Visible for pairing.", 0, true, 1};
+        Row radio{m.bt_phone_radio.empty() ? std::string("Phone radio") : m.bt_phone_radio, "Phones pair with this name.", 0, true, 1};
+        // "Pair a phone": the phone radio is hidden from new phones while phones are paired; one tap makes it visible + pairable for 3 minutes.
+        const int64_t pairLeft = m.bt_pairing == 1 ? std::max<int64_t>(0, m.bt_pair_until_ms - now_) : 0;
+        const int pairState = m.bt_pairing == 1 && pairLeft <= 0 ? 0 : m.bt_pairing;          // a window that ran out before the next snapshot: hidden
+        pair_until_ = pairState == 1 ? m.bt_pair_until_ms : 0; pair_shown_s_ = pairState == 1 ? (pairLeft + 999) / 1000 : -1;
+        std::string left;
+        if (pairState == 1) { char b[24]; const int sec = (int)((pairLeft + 999) / 1000); snprintf(b, sizeof b, "%d:%02d", sec / 60, sec % 60); left = b; }
+        const int chevW = 22;
+        Row pair{"Pair a phone", pairState == 1 ? "Visible for pairing: " + left + " left" : pairState == 2 ? std::string("Visible for pairing (no phone paired yet).")
+                 : pairState == 0 ? std::string("Hidden from new phones. Tap to make it visible for 3 minutes.") : std::string("Makes the phone radio visible for 3 minutes."),
+                 chevW, true, 2, false, pairState == 1 ? left + " left" : pairState == 2 ? std::string("Visible") : pairState == 0 ? std::string("Hidden") : std::string()};
         std::vector<Row> phones;
         for (const auto& d : m.bt_phones) {
             const bool refused = d.refused >= 3 && !d.connected;
@@ -305,19 +302,23 @@ void Menu::pagePass(const Model& m, Canvas* c) {
         Row home{"Home network", m.home_wifi.empty() ? "Not connected. The bridge joins it while parked at home." : "Connected", 0, true, 2, false, m.home_wifi.empty() ? "Not connected" : "Connected"};
         Row more{"More networks", "Coming in a later update.", 0, false, 0, false, "Later update"};
         int shown = std::min(3, (int)phones.size());
+        bool showMore = true;                                   // the "More networks" placeholder row is the first thing to go on a short window (before phone rows)
         for (;;) {
-            std::vector<Row*> rows = {&radio, &vehicle, &home, &more};
+            std::vector<Row*> rows = {&radio, &pair, &vehicle, &home};
+            if (showMore) rows.push_back(&more);
             for (int i = 0; i < shown; ++i) rows.push_back(&phones[i]);
             std::stable_sort(rows.begin(), rows.end(), [](const Row* a, const Row* b) { return a->prio < b->prio; });
             auto total = [&] {
-                int h = y + 3 * (blk + lh(fc) + 8) + rowH(radio) + rowH(vehicle) + rowH(home) + rowH(more) + rh + ((int)phones.size() > shown ? moreH : 0);
+                int h = y + 3 * (blk + lh(fc) + 8) + rowH(radio) + rowH(pair) + rowH(vehicle) + rowH(home) + (showMore ? rowH(more) : 0) + rh + ((int)phones.size() > shown ? moreH : 0);
                 for (int i = 0; i < shown; ++i) h += rowH(phones[i]);
                 return h;
             };
             for (Row* r : rows) r->hide = false;
             for (Row* r : rows) { if (total() <= limit) break; r->hide = true; }
             for (auto it = rows.rbegin(); it != rows.rend(); ++it) if ((*it)->hide) { (*it)->hide = false; if (total() > limit) (*it)->hide = true; }
-            if (total() <= limit || shown <= 1) break;
+            if (total() <= limit) break;
+            if (showMore) { showMore = false; continue; }
+            if (shown <= 1) break;
             --shown;
         }
         auto row = [&](bool first, const Row& r) {
@@ -329,6 +330,11 @@ void Menu::pagePass(const Model& m, Canvas* c) {
         };
         caption("Bluetooth");
         row(true, radio);
+        {
+            const Rect pr = row(false, pair);                                    // the whole row is the button (one tap)
+            add(ID_BT_PAIR, pr, "", 0, false, true, ICON_NONE, ST_ROW);
+            if (c) drawIcon(*c, ICON_CHEV, {W_ - mx - chevW, pr.y + (pr.h - chevW) / 2, chevW, chevW}, P_->dim);
+        }
         for (int i = 0; i < shown; ++i) {
             const Rect rr = row(false, phones[i]);
             const int id = ID_BT_FORGET0 + i;
@@ -346,7 +352,7 @@ void Menu::pagePass(const Model& m, Canvas* c) {
         }
         caption("Wi-Fi");
         row(true, home);
-        row(false, more);
+        if (showMore) row(false, more);
         caption("Recovery, tap twice");
         add(ID_BT_RESET, {mx, y, cw, rh}, "Reset Bluetooth", fl, armed(ID_BT_RESET), true, ICON_NONE, ST_DANGER, 0, "Forget all phones. The vehicle stays paired.");
         y += rh;
@@ -465,7 +471,7 @@ void Menu::drawIcon(Canvas& c, int icon, const Rect& area, Color fg, double alph
     {   // the icon set (Material Design Icons, alpha masks): everything but the Android Auto mark, the bolt and the small glyphs
         const char* nm = icon == ICON_CAM ? "videocam" : icon == ICON_PIP ? "picture_in_picture_alt" : icon == ICON_SPLIT ? "splitscreen" : icon == ICON_GEAR ? "settings"
             : icon == ICON_MAX ? "fullscreen" : icon == ICON_CLOSE ? "close" : icon == ICON_FIT ? "fit_screen" : icon == ICON_FILL ? "zoom_out_map" : icon == ICON_MIRROR ? "flip"
-            : icon == ICON_FLIP ? "flip_vertical" : icon == ICON_RESET ? "settings_backup_restore" : icon == ICON_ZONE ? "crop" : icon == ICON_PRECOND ? "battery_charging_full" : nullptr;
+            : icon == ICON_FLIP ? "flip_vertical" : icon == ICON_RESET ? "settings_backup_restore" : icon == ICON_PRECOND ? "battery_charging_full" : nullptr;
         if (const IconMask* mk = nm ? iconMask(nm) : nullptr) {
             c.drawMask(mk->a, mk->w, mk->h, {(int)std::lround(ox), (int)std::lround(oy), u, u}, col);
             return;
@@ -499,7 +505,7 @@ void Menu::drawIcon(Canvas& c, int icon, const Rect& area, Color fg, double alph
 }
 
 void Menu::drawWidget(Canvas& c, const Widget& w) {
-    if (w.id == ID_NONE || w.id == ID_ZONE_CANVAS) return;                    // invisible touch absorbers
+    if (w.id == ID_NONE) return;                                              // invisible touch absorber
     const Color white{255, 255, 255, 255};
     if (w.id == ID_SPLIT_HANDLE) {                                            // the divider grip: a short bar on the pane boundary (the hit band is much taller)
         const int gw = S(96), gh = S(8), cy = w.r.y + w.r.h / 2;
@@ -576,7 +582,7 @@ void Menu::drawWidget(Canvas& c, const Widget& w) {
             if (bw > 0) c.fillRoundRect4({w.r.x, w.r.y + w.r.h - 4, bw, 4}, 0, bw >= w.r.w - 2 ? 0 : 2, 2, 2, white.withAlpha(0.85));
         }
         break; }
-    default: {         // plain button (Clear, zone editor buttons)
+    default: {         // plain button
         const Color bg = !w.enabled ? P_->surf2.withAlpha(0.6) : w.selected ? P_->acc : (pressed ? P_->track : P_->surf2);
         const Color fg = !w.enabled ? P_->off : w.selected ? white : P_->text;
         c.fillRoundRect(w.r, 6, bg);
@@ -839,24 +845,7 @@ void Menu::render(Canvas& c, const Model& m, int64_t now) {
     if (page(screen_)) {
         pagePass(m, &c);
         for (const auto& w : widgets_) drawWidget(c, w);
-        return;
     }
-    // ZoneEdit
-    const Rect v = m.cam_view;
-    const Color dim = P_->shade;
-    int x0 = zx0_, y0 = zy0_, x1 = zx1_, y1 = zy1_;
-    if (!zone_has_) { x0 = v.x; y0 = v.y; x1 = v.x + v.w; y1 = v.y + v.h; }
-    c.fillRoundRect({v.x, v.y, v.w, std::max(0, y0 - v.y)}, 0, dim);
-    c.fillRoundRect({v.x, y1, v.w, std::max(0, v.y + v.h - y1)}, 0, dim);
-    c.fillRoundRect({v.x, y0, std::max(0, x0 - v.x), std::max(0, y1 - y0)}, 0, dim);
-    c.fillRoundRect({x1, y0, std::max(0, v.x + v.w - x1), std::max(0, y1 - y0)}, 0, dim);
-    c.strokeRoundRect({x0, y0, x1 - x0, y1 - y0}, 0, S(4), P_->acc);
-    for (int cx : {x0, x1}) for (int cy : {y0, y1}) c.fillRoundRect({cx - S(10), cy - S(10), S(20), S(20)}, S(10), white);
-    const std::string hint = zone_has_ ? "Area to keep. Drag again to redraw." : "Drag on the picture to choose the area to keep.";
-    const int fb = fBody(), hw = c.textWidth(hint, fb) + 48, hh = 56;
-    c.fillRoundRect({(W_ - hw) / 2, 24, hw, hh}, 8, P_->surf);
-    c.textCentered({(W_ - hw) / 2, 24, hw, hh}, hint, fb, P_->text);
-    for (const auto& w : widgets_) drawWidget(c, w);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -917,12 +906,14 @@ Intent Menu::activate(int id, const Model& m) {
     case ID_EXP_HWDEC_OFF: case ID_EXP_HWDEC_ON: it.kind = Intent::SetExpHwDecode; it.i = id - ID_EXP_HWDEC_OFF; break;
     case ID_EXP_HOMEWIFI_OFF: case ID_EXP_HOMEWIFI_ON: it.kind = Intent::SetExpHomeWifi; it.i = id - ID_EXP_HOMEWIFI_OFF; break;
     case ID_GPS_VEHICLE: case ID_GPS_PHONE: it.kind = Intent::SetGpsSource; it.i = id - ID_GPS_VEHICLE; break;
+    case ID_EXP_HWENC_OFF: case ID_EXP_HWENC_ON: it.kind = Intent::SetExpHwEncode; it.i = id - ID_EXP_HWENC_OFF; break;
     case ID_EXP_SPLITCOVER_OFF: case ID_EXP_SPLITCOVER_ON: it.kind = Intent::SetExpSplitCover; it.i = id - ID_EXP_SPLITCOVER_OFF; break;
     case ID_EXP_WAKEZONE_OFF: case ID_EXP_WAKEZONE_ON: it.kind = Intent::SetExpWakeZone; it.i = id - ID_EXP_WAKEZONE_OFF; break;
     case ID_DBG_RESTART: case ID_DBG_REBOOT: case ID_DBG_APPLY_UPDATE:
         if (armed(id)) { it.kind = id == ID_DBG_RESTART ? Intent::SysRestart : id == ID_DBG_REBOOT ? Intent::SysReboot : Intent::SysApplyUpdate; arm_id_ = 0; }
         else { arm_id_ = id; arm_t_ = now_; arm_draw_ = now_; }     // first tap: arm (the same button turns red, "Tap again to confirm", for 3 s)
         break;
+    case ID_BT_PAIR: if (w) it.kind = Intent::BtPair; break;           // Connections: one tap (harmless: opens the pairing window, or extends it)
     case ID_BT_FORGET0: case ID_BT_FORGET0 + 1: case ID_BT_FORGET0 + 2: case ID_BT_FORGET0 + 3: case ID_BT_RESET:   // Connections: same two-tap rule
         if (!w) break;                                                   // not on screen (no such phone row)
         if (armed(id)) { it.kind = id == ID_BT_RESET ? Intent::BtReset : Intent::BtForget; it.i = id == ID_BT_RESET ? 0 : id - ID_BT_FORGET0; arm_id_ = 0; }
@@ -932,50 +923,20 @@ Intent Menu::activate(int id, const Model& m) {
     case ID_CAM_MIRROR: it.kind = Intent::SetCamMirror; it.i = m.prefs.cam_mirror ? 0 : 1; break;
     case ID_CAM_FLIP: it.kind = Intent::SetCamFlip; it.i = m.prefs.cam_flip ? 0 : 1; break;
     case ID_CAM_RESET: it.kind = Intent::ResetCamView; break;
-    case ID_ZONE_EDIT: case ID_CAM_ZONE: {
-        zone_from_settings_ = (id == ID_ZONE_EDIT);
-        screen_ = Screen::ZoneEdit; it.kind = Intent::BeginZoneEdit;
-        const Rect& v = m.cam_view; const Roi& r = m.prefs.roi;
-        zone_has_ = !r.full() && !v.empty();
-        zx0_ = v.x + (int)(r.x * v.w); zy0_ = v.y + (int)(r.y * v.h);
-        zx1_ = zx0_ + (int)(r.w * v.w); zy1_ = zy0_ + (int)(r.h * v.h);
-        break; }
-    case ID_ZONE_RESET:
-        if (screen_ == Screen::Settings && !w) break;                    // Settings shows "Clear" only while a zone is set
-        it.kind = Intent::ResetRoi; zone_has_ = false;
-        if (screen_ == Screen::ZoneEdit) screen_ = zone_from_settings_ ? Screen::Settings : Screen::Hidden;
-        break;
-    case ID_ZONE_CANCEL: screen_ = zone_from_settings_ ? Screen::Settings : Screen::Hidden; it.kind = Intent::EndZoneEdit; zone_has_ = false; break;
-    case ID_ZONE_SAVE: {
-        const Rect& v = m.cam_view;
-        if (!zone_has_ || v.empty()) break;
-        it.kind = Intent::SaveRoi;
-        it.roi = {double(zx0_ - v.x) / v.w, double(zy0_ - v.y) / v.h, double(zx1_ - zx0_) / v.w, double(zy1_ - zy0_) / v.h};
-        it.roi.clamp();
-        screen_ = zone_from_settings_ ? Screen::Settings : Screen::Hidden; zone_has_ = false;
-        break; }
     default: break;
     }
     return it;
 }
 
-void Menu::zoneDrag(int x, int y, bool start, const Model& m) {
-    const Rect& v = m.cam_view;
-    if (v.empty()) return;
-    x = std::clamp(x, v.x, v.x + v.w); y = std::clamp(y, v.y, v.y + v.h);
-    if (start) { ax_ = x; ay_ = y; zx0_ = zx1_ = x; zy0_ = zy1_ = y; zone_has_ = false; return; }
-    zx0_ = std::min(ax_, x); zx1_ = std::max(ax_, x); zy0_ = std::min(ay_, y); zy1_ = std::max(ay_, y);
-    zone_has_ = (zx1_ - zx0_) >= S(24) && (zy1_ - zy0_) >= S(24);
-}
-
 bool Menu::tick(int64_t now) {
     bool changed = false;
     // The control bar / window buttons disappear by themselves a few seconds after the last touch (the bar stays on the full-screen camera and Energy).
-    // Settings / Debug / zone editor never time out.
+    // Settings / Experimental / Connections / Debug never time out.
     if (screen_ == Screen::Home && !fullPage(mode_) && now - last_activity_ > kAwakeMs) { screen_ = Screen::Hidden; changed = true; }
     if (screen_ == Screen::Hidden && !fullPage(mode_) && awakeAt(now) != last_awake_) changed = true;
     if (arm_id_ && now - arm_t_ >= 3000) { arm_id_ = 0; changed = true; }
     else if (arm_id_ && (screen_ == Screen::Debug || screen_ == Screen::Connections) && now - arm_draw_ >= 100) { arm_draw_ = now; changed = true; }   // the countdown line along the armed button
+    if (screen_ == Screen::Connections && pair_until_ > 0 && std::max<int64_t>(0, (pair_until_ - now + 999) / 1000) != pair_shown_s_) changed = true;   // "Visible for pairing: m:ss left"
     return changed;
 }
 

@@ -48,7 +48,12 @@ public:
     // set it before start(). forget/reset run in the background (sync D-Bus calls on their own thread) and log every removal.
     void setSnapshotCallback(std::function<void(const BtSnapshot&)> cb);
     void forget(const std::string& addr);   // remove this phone's bond on the phone radio
-    void reset();                            // remove every bond on the phone radio and phones on the vehicle radio (the vehicle stays); phone radio visible again
+    void reset();                            // remove every bond on the phone radio and phones on the vehicle radio (the vehicle stays); opens the pairing window
+    // Pairing policy of the PHONE radio. No phone bonded: discoverable + pairable (first setup / recovery). One or more bonded: connectable for them
+    // (they reconnect, and the Pi can still ConnectProfile to them) but NOT discoverable or pairable, except during a pairing window of kPairWindowS,
+    // opened by this call (Settings > Connections > Pair a phone), by reset() and by a forget() that leaves no phone. The agent rejects pairing outside it.
+    static constexpr int kPairWindowS = 180;
+    void openPairingWindow();
 private:
     class Impl;
     std::unique_ptr<Impl> impl_;

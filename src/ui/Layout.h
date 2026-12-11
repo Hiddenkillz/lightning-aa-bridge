@@ -20,7 +20,7 @@ struct Rect {
     bool empty() const { return w <= 0 || h <= 0; }
 };
 
-// Normalised crop of the camera frame ("safe zone"), 0..1 of the source frame.
+// Normalised rectangle of the camera frame, 0..1 of the source frame (the part of the picture the view shows).
 struct Roi {
     double x = 0, y = 0, w = 1, h = 1;
     bool full() const { return x <= 0 && y <= 0 && w >= 1 && h >= 1; }
@@ -38,7 +38,6 @@ struct Prefs {
     double pip_frac = 0.52;              // PiP width as a fraction of the window width (pinch-zoom sets this; persisted)
     double split_ratio = 0.5;            // Split is stacked (phone on top, camera below): fraction of the HEIGHT for the phone
     bool auto_cam_reverse = false;
-    Roi roi;                             // camera safe zone
     // transient (never saved): the PiP is being dragged and follows the finger; on release it snaps to the nearest corner
     bool pip_drag = false; int pip_x = 0, pip_y = 0;     // top-left in window pixels
     // Debug page values (persisted like every other setting). 0 = follow the truck.
@@ -55,12 +54,16 @@ struct Prefs {
     bool exp_home_wifi = false;          // Settings > Experimental: keep the optional home-network station up while driving (shares the phone's radio). Read from prefs.conf by the optional home-network station script (not part of the public release).
     bool exp_split_cover = false;        // Settings > Experimental: Split camera fills its pane (cropped to the pane's aspect) instead of letterboxing
     bool exp_wake_zone = false;          // Settings > Experimental: the control bar only wakes from a tap in the (invisible) top-centre band where it appears; other taps go to Android Auto only
+    bool exp_hw_encode = false;          // Settings > Experimental: encode the output with the Pi's hardware encoder (config video_hw_encode; next bridge start)
     bool exp_hw_decode = false;          // Settings > Experimental: decode the phone's video with the Pi's hardware decoder. Feeds config video_hw_decode (main.cpp); applies after a restart.
     // camera view (the full-screen camera bar; applies in every layout, persisted)
     bool cam_fill = false;               // full-screen camera: Fit (whole picture, letterboxed) or Fill (crop to the window)
     bool cam_mirror = false, cam_flip = false;   // horizontal / vertical flip (how the camera is mounted)
     double cam_zoom = 1.0;               // 1..4, pinch in the full-screen camera
-    double cam_cx = 0.5, cam_cy = 0.5;   // centre of the zoomed view inside the safe zone, 0..1
+    double cam_cx = 0.5, cam_cy = 0.5;   // centre of the zoomed view inside the frame, 0..1
+    // Which part stays visible when the picture is trimmed to cover its pane (Split with cover, full-screen camera with Fill): 0 = top / left edge of the
+    // picture, 1 = bottom / right, 0.5 = centred. Only the crop OFFSET follows it (its size never changes: no scaler renegotiation while dragging).
+    double cam_pan_x = 0.5, cam_pan_y = 0.5;
 };
 
 struct Pane {                            // one video layer as the compositor should draw it
@@ -134,9 +137,9 @@ inline void cornerPos(Corner c, double& px, double& py) { px = (c == Corner::TL 
 inline bool atCorner(const Prefs& p, Corner c) { double x, y; cornerPos(c, x, y); return std::fabs(p.pip_px - x) < 0.02 && std::fabs(p.pip_py - y) < 0.02; }
 inline constexpr int kPipMargin = 16;                 // px between the PiP and the window edges
 
-// The safe zone narrowed by the zoom/pan view (zoom 1 = the whole safe zone).
+// The part of the frame the zoom/pan view shows (zoom 1 = the whole frame).
 inline Roi viewRoi(const Prefs& p) {
-    Roi r = p.roi; r.clamp();
+    Roi r;
     const double z = std::clamp(p.cam_zoom, 1.0, 4.0);
     if (z <= 1.0001) return r;
     const double vw = r.w / z, vh = r.h / z;
@@ -145,31 +148,62 @@ inline Roi viewRoi(const Prefs& p) {
     return {x, y, vw, vh};
 }
 
+inline double panFrac(double v) { return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.5; }
+
+// The camera covers its target (no letterbox): Split with cover on, the full-screen camera with Fill on.
+inline bool cameraCovers(Mode mode, const Prefs& p) { return (p.cam_fill && mode == Mode::FullCam) || (mode == Mode::Split && (splitCover() || p.exp_split_cover)); }
+inline int splitPhoneHeight(const Prefs& p, int H) {
+    int ph = (int)(H * std::clamp(p.split_ratio > 0.0 ? p.split_ratio : 0.5, 0.25, 0.75));
+    return std::clamp(even(ph), even(H / 4), even(H * 3 / 4));
+}
+// How a covering camera view is trimmed. axis: 0 = not trimmed, 1 = left/right (cam_pan_x chooses), 2 = top/bottom (cam_pan_y chooses).
+// excess = hidden part / shown part, so a finger moving d px over a pane of n px moves the pan by d / (n * excess): the picture follows the finger 1:1.
+struct CoverTrim { int axis = 0; double k = 1, excess = 0; };
+inline CoverTrim coverTrim(Mode mode, const Prefs& p, int W, int H, int cam_w, int cam_h) {
+    CoverTrim t;
+    if (!cameraCovers(mode, p) || W <= 0 || H <= 0) return t;
+    const Roi v = viewRoi(p);
+    const double sw = cam_w > 0 ? cam_w : 1280, sh = cam_h > 0 ? cam_h : 720;
+    const int th = mode == Mode::Split ? H - splitPhoneHeight(p, H) : H;
+    if (th <= 0) return t;
+    const double want = (double)W / th, have = (sw * v.w) / (sh * v.h);
+    if (have > want * 1.0001) { t.axis = 1; t.k = want / have; }
+    else if (have < want / 1.0001) { t.axis = 2; t.k = have / want; }
+    if (t.axis) t.excess = (1 - t.k) / t.k;
+    return t;
+}
+
 // cam_w/cam_h: camera source resolution (for crop pixels and aspect).
 inline Layout compute(Mode mode, const Prefs& p, int W, int H, int cam_w, int cam_h, bool phone_present, bool camera_present, bool phone_reshaped = true) {
     Layout L;
     Roi roi = viewRoi(p);
     const double sw = cam_w > 0 ? cam_w : 1280, sh = cam_h > 0 ? cam_h : 720;
-    // Fill: trim the view to the target's aspect so the picture covers it. Full-screen camera: when the Fill setting is on. Split: always (the
-    // camera pane is wide and short; a letterboxed picture there wasted most of it); the safe zone still decides what the crop keeps.
-    int split_ph = 0;
-    if (mode == Mode::Split) { split_ph = (int)(H * std::clamp(p.split_ratio > 0.0 ? p.split_ratio : 0.5, 0.25, 0.75)); split_ph = std::clamp(even(split_ph), even(H / 4), even(H * 3 / 4)); }
+    // Fill: trim the view to the target's aspect so the picture covers it. Full-screen camera: when the Fill setting is on. Split: with cover on (the
+    // camera pane is wide and short; a letterboxed picture there wastes most of it). cam_pan_x / cam_pan_y choose which part of the trimmed axis stays.
+    const int split_ph = mode == Mode::Split ? splitPhoneHeight(p, H) : 0;
     const bool cover = splitCover() || p.exp_split_cover;
-    const bool fill = (p.cam_fill && mode == Mode::FullCam) || (mode == Mode::Split && cover);
+    const bool fill = cameraCovers(mode, p);
     const int tw = W, th = mode == Mode::Split ? H - split_ph : H;      // the rect the camera must cover
+    const Roi view = roi;                                               // before the trim: the crop slides inside this
+    const double pan_x = panFrac(p.cam_pan_x), pan_y = panFrac(p.cam_pan_y);
+    bool trim_x = false, trim_y = false;
     if (fill && tw > 0 && th > 0) {
         const double want = (double)tw / th, have = (sw * roi.w) / (sh * roi.h);
-        if (have > want) { const double k = want / have; roi.x += roi.w * (1 - k) / 2; roi.w *= k; }
-        else if (have < want) { const double k = have / want; roi.y += roi.h * (1 - k) / 2; roi.h *= k; }
+        if (have > want) { const double k = want / have; roi.x += roi.w * (1 - k) * pan_x; roi.w *= k; trim_x = true; }
+        else if (have < want) { const double k = have / want; roi.y += roi.h * (1 - k) * pan_y; roi.h *= k; trim_y = true; }
     }
     const double cw = sw * roi.w, ch = sh * roi.h;                    // cropped source size
     if (cam_w > 0 && cam_h > 0) {
         // The cropped frame keeps aligned dimensions (multiples of cam_crop_align, default 16): the mixer's scaler has a fast path only for aligned widths;
         // an arbitrary crop (observed: 814 and 688 px wide) made every frame cost more than its interval and the picture fell seconds behind. Offsets stay even.
         const int a = camCropAlign();
+        // The size depends only on the trimmed view, never on the pan: dragging the visible part moves the crop offset only (no new scaler setup per step).
+        // On a trimmed axis the aligned crop is placed by the pan inside the untrimmed view, so pan 0 / 1 reach the picture's edges exactly.
         int cwp = std::min(cam_w, alignDown((int)(roi.w * cam_w), a)), chp = std::min(cam_h, alignDown((int)(roi.h * cam_h), a));
-        L.camera_crop.left = std::clamp(even((int)(roi.x * cam_w)), 0, cam_w - cwp);
-        L.camera_crop.top = std::clamp(even((int)(roi.y * cam_h)), 0, cam_h - chp);
+        const int lx = trim_x ? (int)std::lround(view.x * cam_w + pan_x * std::max(0.0, view.w * cam_w - cwp)) : (int)(roi.x * cam_w);
+        const int ty = trim_y ? (int)std::lround(view.y * cam_h + pan_y * std::max(0.0, view.h * cam_h - chp)) : (int)(roi.y * cam_h);
+        L.camera_crop.left = std::clamp(even(lx), 0, cam_w - cwp);
+        L.camera_crop.top = std::clamp(even(ty), 0, cam_h - chp);
         L.camera_crop.right = std::max(0, cam_w - L.camera_crop.left - cwp);
         L.camera_crop.bottom = std::max(0, cam_h - L.camera_crop.top - chp);
     }

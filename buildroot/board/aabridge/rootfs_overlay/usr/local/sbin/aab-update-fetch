@@ -18,12 +18,33 @@ CONF=/etc/aa-bridge/update.conf
 URL=$(sed -n 's/^url=//p' "$CONF")
 [ -n "$URL" ] || { status "idle $(now)"; exit 0; }
 
+# Versions are build tags buildroot-YYYYMMDD with an optional lower-case suffix (buildroot-20250102d). Only a version that sorts STRICTLY after the
+# running build (and after a staged one, if any) is fetched: an older signed bundle offered by the server (or by someone in the middle of a plain-HTTP
+# link) is never staged. Order: date, then suffix length, then suffix ("" < a < z < aa). Anything else is not ordered and never staged.
+# Deliberate rollbacks are not affected: they go through the A/B slots (a trial boot that is not committed falls back by itself; aab-update and
+# the Debug page's "Restart into" do no version check).
+ver_ok() { printf '%s\n' "$1" | grep -Eqx 'buildroot-[0-9]{8}[a-z]{0,4}'; }
+ver_gt() {   # $1 > $2 (both ver_ok)
+    a=${1#buildroot-}; b=${2#buildroot-}
+    da=$(printf '%s' "$a" | cut -c1-8); db=$(printf '%s' "$b" | cut -c1-8); sa=$(printf '%s' "$a" | cut -c9-); sb=$(printf '%s' "$b" | cut -c9-)
+    [ "$da" != "$db" ] && { [ "$da" -gt "$db" ]; return; }
+    [ "${#sa}" -ne "${#sb}" ] && { [ "${#sa}" -gt "${#sb}" ]; return; }
+    [ "$sa" != "$sb" ] && [ "$(printf '%s\n%s\n' "$sa" "$sb" | LC_ALL=C sort | tail -n1)" = "$sa" ]
+}
+clean() { printf '%s' "$1" | head -c 200 | tr -cd 'A-Za-z0-9._-' | head -c 64; }   # an untrusted string, safe for logs / the status file
+
 status "checking"
 CUR=$(cat /etc/aa-bridge-build)
-REMOTE=$(wget -q -T 5 -O - "${URL%/*}/aa-bridge-latest.version" 2>/dev/null)
+REMOTE=$(wget -q -T 5 -O - "${URL%/*}/aa-bridge-latest.version" 2>/dev/null | head -n1 | tr -d '\r')
 if [ -z "$REMOTE" ] || [ "$REMOTE" = "$CUR" ]; then status "idle $(now)"; exit 0; fi
+if ! ver_ok "$REMOTE"; then echo "aab-update-fetch: the server's version '$(clean "$REMOTE")' is not a buildroot-YYYYMMDD tag: ignored"; status "idle $(now)"; exit 0; fi
 STAGED=$(cat /etc/aa-bridge/update-staged 2>/dev/null)
 if [ "$REMOTE" = "$STAGED" ]; then status "staged $REMOTE"; exit 0; fi   # already staged, waiting for the Debug-page button
+if ! ver_ok "$CUR"; then echo "aab-update-fetch: the running build tag '$(clean "$CUR")' cannot be ordered: not staging $REMOTE (no downgrade check possible)"; status "idle $(now)"; exit 0; fi
+if ! ver_gt "$REMOTE" "$CUR"; then echo "aab-update-fetch: the server offers $REMOTE, not newer than the running $CUR: skipped (no downgrades)"; status "idle $(now)"; exit 0; fi
+if [ -n "$STAGED" ] && ver_ok "$STAGED" && ! ver_gt "$REMOTE" "$STAGED"; then
+    echo "aab-update-fetch: the server offers $REMOTE, not newer than the staged $STAGED: skipped"; status "staged $STAGED"; exit 0
+fi
 
 # one fetch at a time
 exec 9>/run/aab-update-fetch.lock

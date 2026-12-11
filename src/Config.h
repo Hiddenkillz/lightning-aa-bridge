@@ -9,8 +9,11 @@
 struct Config {
     // WiFi
     std::string ap_ssid        = "AABridge";
-    std::string ap_password    = "aabridgepass";
+    std::string ap_password    = "";             // empty = generate a random one on first boot (stored in /var/lib/aa-bridge/ap_password, see ApPassword.h); the old public default "aabridgepass" counts as empty
     std::string ap_iface       = "wlan0";
+    // The phone-facing TCP listener (port 5277) binds to the access point's own address only (the address the phone is sent over Bluetooth; set by
+    // aa-bridge-setup.sh). Bound with IP_FREEBIND, so it works before hostapd has the address up. "0.0.0.0" = every interface (the old behaviour).
+    std::string hu_listen_addr = "192.168.50.1";
 
     // Bluetooth
     std::string bt_name        = "AA-Bridge";
@@ -30,8 +33,7 @@ struct Config {
     std::string md_dhparam     = "/etc/aa-bridge/dhparam.pem";   // optional
     std::string md_ca          = "/etc/aa-bridge/galroot_cert.pem"; // optional
 
-    // Head-unit-role TLS identity presented to the phone (we are the TLS client). The well-known AA head unit
-    // certificate that aasdk/AAWirelessDongle ship; valid until 2048.
+    // Head-unit-role TLS identity presented to the phone (we are the TLS client): head-unit certificate and key supplied by the user.
     std::string hu_year = "2024";                       // head-unit role: vehicle model year advertised to the phone (ServiceDiscoveryResponse)
     int hu_width_margin = 0, hu_height_margin = 0;   // head-unit role: margins advertised to the phone (AAP UI resolution = codec - margins); test knob until the real window is wired
     std::string hu_cert        = "/etc/aa-bridge/hu_cert.pem";
@@ -43,7 +45,7 @@ struct Config {
     int camera_overlay_y       = 0;    // pixels from bottom edge
     int camera_overlay_w       = 480;  // overlay width
     int camera_overlay_h       = 270;  // overlay height
-    int camera_width           = 640;  // camera source size (for safe-zone crop maths)
+    int camera_width           = 640;  // camera source size (for the zoom / cover crop maths)
     int camera_height          = 480;
     bool camera_test           = false; // use videotestsrc instead of RTSP (layout testing)
     // The head unit shows only a window of our video frame (Sync 4 centre-crops 1280x720 to its screen aspect, scaled uniformly).
@@ -146,7 +148,7 @@ struct Config {
     std::string window_cache_path = "/etc/aa-bridge/window.conf";   // last window the vehicle announced; used for a phone that connects before the vehicle does (empty = off)
     bool split_cover           = false;   // Split: the camera covers its pane instead of a letterboxed fit. OFF until the mixer cost is measured on the Pi
     int  cam_resampler         = -1;      // mixer scaler for the camera pad: -1 GStreamer default, 0 nearest, 1 linear, 2 cubic, 3 lanczos (split_cover measurements)
-    int cam_crop_align         = 16;      // camera zoom/zone crop: cropped width and height rounded down to a multiple of this (observed: an 814/688 px wide crop pushed the mixer's scaler off its fast path -> 5-13 s mixer lag); 2 = old behaviour
+    int cam_crop_align         = 16;      // camera zoom / cover crop: cropped width and height rounded down to a multiple of this (observed: an 814/688 px wide crop pushed the mixer's scaler off its fast path -> 5-13 s mixer lag); 2 = old behaviour
     int cam_zoom_lag_reset_ms  = 3000;    // zoom self-heal: mixer lag above this ...
     int cam_zoom_lag_reset_hold_s = 10;   // ... for this long while the camera is zoomed -> the zoom is reset and saved (a later lag-guard restart then starts clean); 0 = off
     int lag_guard_ms           = 3000;    // mixer lag above this for lag_guard_hold_s => restart the service (0 = off)
@@ -171,6 +173,7 @@ struct Config {
     // Video
     // EXPERIMENTS (the Settings > Experimental page writes prefs that main.cpp copies over these at start-up; config keys force them)
     int  video_hw_decode       = 0;       // 1: decode the phone's H.264 with the Pi's hardware decoder (v4l2h264dec) instead of openh264dec (CPU relief at 1080p)
+    int  video_hw_encode       = 0;       // 1: encode the output with the Pi 4's hardware encoder (v4l2h264enc, explicit H.264 level 4) instead of x264; a start-up self-test falls back to x264. Fix credit: busterb (PR #1)
     int  bt_hfp_wbs            = 0;       // HD calling (mSBC wideband): 0 off (CVSD only, codec negotiation not claimed), 1 probe (negotiate + log, audio stays CVSD), 2 on
     int video_width            = 1280;
     int video_height           = 720;
@@ -185,11 +188,12 @@ struct Config {
     int mix_latency_ms         = 50;   // compositor aggregation wait (lower = less delay, more risk of dropped late frames)
     int video_bitrate          = 4000000;
 
-    static Config load(const std::string& path) {
-        Config c;
+    // Layered: start from `base` (e.g. the image's own defaults file) and let this file override it key by key.
+    static Config load(const std::string& path) { return load(path, Config(), false); }
+    static Config load(const std::string& path, Config c, bool quiet_missing) {
         std::ifstream f(path);
         if (!f.is_open()) {
-            std::cerr << "[Config] No config file at " << path << ", using defaults" << std::endl;
+            if (!quiet_missing) std::cerr << "[Config] No config file at " << path << ", using defaults" << std::endl;
             return c;
         }
         std::string line;
@@ -203,6 +207,7 @@ struct Config {
             if (key == "ap_ssid")           c.ap_ssid = val;
             else if (key == "ap_password")  c.ap_password = val;
             else if (key == "ap_iface")     c.ap_iface = val;
+            else if (key == "hu_listen_addr") c.hu_listen_addr = val;
             else if (key == "bt_name")      c.bt_name = val;
             else if (key == "visible_x")    c.visible_x = std::stoi(val);
             else if (key == "visible_y")    c.visible_y = std::stoi(val);
@@ -218,6 +223,7 @@ struct Config {
             else if (key == "camera_overlay_w") c.camera_overlay_w = std::stoi(val);
             else if (key == "camera_overlay_h") c.camera_overlay_h = std::stoi(val);
             else if (key == "video_hw_decode") c.video_hw_decode = std::stoi(val);
+            else if (key == "video_hw_encode") c.video_hw_encode = std::stoi(val);
             else if (key == "bt_hfp_wbs")   c.bt_hfp_wbs = std::stoi(val);
             else if (key == "video_width")  c.video_width = std::stoi(val);
             else if (key == "video_height") c.video_height = std::stoi(val);

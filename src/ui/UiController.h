@@ -8,7 +8,7 @@
 //   mode aa|cam|split|pip      switch display mode now
 //   start aa|cam|split|pip     "always start on" preference (saved)
 //   corner tl|tr|bl|br | size s|m|l | split 0.25..0.75 | autocam 0|1   (saved)
-//   roi x y w h  /  roi reset  camera safe zone, normalised 0..1 (saved)
+//   campan Y [X] | campan reset  which part of a trimmed (covering) camera picture shows: 0 top/left .. 1 bottom/right (saved)
 //   phone 0|1 | camera 0|1     presence (until HeadUnit/RTSP report it)
 //   reverse 0|1                gear = reverse (auto-camera when enabled)
 //   moving 0|1                 vehicle moving (informational; the menu is never locked)
@@ -79,7 +79,7 @@ public:
     void setEnergy(const obd::Snapshot& s);
     bool energyShown() const { return cfg_.obd_enable; }
     // Bluetooth for Settings > Connections: BtBootstrap's snapshot (every nudge tick and after an action; re-renders only while the page is up and
-    // something changed), and where the page's two-tap actions go: kind 1 = forget the phone with this address, 2 = reset (forget all phones).
+    // something changed), and where the page's actions go: kind 1 = forget the phone with this address, 2 = reset (forget all phones), 3 = open the pairing window ("Pair a phone").
     void setBluetooth(const BtSnapshot& s);
     void setBluetoothActionSink(std::function<void(int kind, std::string addr)> sink) { std::lock_guard<std::mutex> l(m_); bt_sink_ = std::move(sink); }
     bool preconditionOn() const { std::lock_guard<std::mutex> l(m_); return precond_ != 0; }
@@ -118,6 +118,7 @@ public:
     }
     Rect phoneRect() const { std::lock_guard<std::mutex> l(m_); return layout_.phone.rect; }
     Rect cameraRect() const { std::lock_guard<std::mutex> l(m_); return layout_.camera.rect; }
+    CropPx cameraCrop() const { std::lock_guard<std::mutex> l(m_); return layout_.camera_crop; }
     Prefs prefs() const { std::lock_guard<std::mutex> l(m_); return prefs_; }
 
     static bool loadPrefs(const std::string& path, Prefs& p);
@@ -142,7 +143,8 @@ private:
     Model modelLocked() const;
     void applyIntentLocked(const Intent& it);
     void handleUiTouchLocked(const Routed& r);
-    void panLocked(int ox, int oy, int action);
+    void panLocked(int ox, int oy, int action);               // camera pane, one finger: pans a zoomed view, or chooses the visible part of a trimmed (covering) one; double-tap re-centres
+    bool viewPanOnLocked() const;                              // Split with cover / full-screen Fill, not zoomed, live camera, picture trimmed: a drag moves cam_pan_x/y
     void dragPipLocked(int ox, int oy, int action);           // one-finger drag of the PiP window: follows the finger, snaps to a corner on release
     enum class PipDrag { None, Pending, Dragging } pipd_ = PipDrag::None; int pipd_sx_ = 0, pipd_sy_ = 0, pipd_rx_ = 0, pipd_ry_ = 0; int64_t pipd_render_ms_ = 0, pipd_gap_ms_ = 80; bool pipd_dirty_ = false;
     void commandLocked(const std::string& line, bool& save, bool& ok);
@@ -171,11 +173,11 @@ private:
     int precond_ = 0;                                   // transient
     obd::Snapshot obd_; bool obd_have_ = false; int64_t energy_render_ms_ = 0;   // last vehicle-data snapshot (Energy page)
     void fillEnergyLocked(Model& m) const;
-    BtSnapshot bt_; bool bt_have_ = false;                 // last Bluetooth snapshot (Connections page)
+    BtSnapshot bt_; bool bt_have_ = false; int64_t bt_rx_ms_ = 0;                 // last Bluetooth snapshot (Connections page)
     std::function<void(int, std::string)> bt_sink_;
     void evalSensorsLocked();                              // effective reverse (Debug override) + the values sent to the phone
     bool phone_session_ = false;                           // a phone session is up (video may not have started yet)
-    bool phone_ = false, camera_ = false, reverse_ = false, moving_ = false, zone_edit_ = false;
+    bool phone_ = false, camera_ = false, reverse_ = false, moving_ = false;
     int touch_w_ = 0, touch_h_ = 0;
     bool window_from_margins_ = false;                     // the head unit told us (SDR margins): do not guess from the touchscreen aspect
     enum class Reshape { None, Requested, Accepted, Failed, Restoring };      // Split: has the phone re-laid its UI out for the pane?
@@ -191,6 +193,9 @@ private:
     bool flip_applied_ = false, last_mirror_ = false, last_flip_ = false;
     enum class ZoomGesture { None, Pan, Pinch } zoomg_ = ZoomGesture::None;   // full-screen camera: drag pans, two fingers zoom
     int zpan_x_ = 0, zpan_y_ = 0; double zoom_d0_ = 1, zoom_z0_ = 1;
+    int zpan_sx_ = 0, zpan_sy_ = 0; int64_t zpan_down_ms_ = 0;   // where / when the camera-pane finger went down
+    bool view_drag_ = false;                                   // a drag is moving cam_pan_x/y (it began after the finger moved past the slop)
+    int64_t cam_tap_ms_ = -1000000; int cam_tap_x_ = 0, cam_tap_y_ = 0;   // last plain tap on a trimmed camera pane (double-tap re-centres)
     struct CalibTouch { int x, y, a; };
     std::vector<CalibTouch> calib_touches_;
     int calib_count_ = 0;

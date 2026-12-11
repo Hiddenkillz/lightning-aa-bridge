@@ -40,7 +40,6 @@ static uint8_t alphaAt(const Canvas& c, int x, int y) { return c.data()[((size_t
 static Model mk(Mode mode, bool phone, bool cam, const Prefs& p = Prefs()) {
     Model m; m.mode = mode; m.prefs = p; m.phone = phone; m.camera = cam;
     m.layout = compute(mode, p, W, H, 640, 480, phone, cam);
-    m.cam_view = compute(Mode::FullCam, Prefs(), W, H, 640, 480, false, true).camera.rect;
     return m;
 }
 
@@ -146,10 +145,16 @@ int main(int argc, char** argv) {
       Model pp = mk(Mode::Pip, false, false); mm.render(c, pp, t); CHECK(findBtn(mm, ID_PANE_MAX) && findBtn(mm, ID_PANE_CLOSE));   // also on a placeholder window
       Model ful = mk(Mode::FullAA, true, true); mm.render(c, ful, t); CHECK(!findBtn(mm, ID_PANE_MAX)); }
 
-    // ---- full-screen camera bar: Fit/Fill, Mirror, Flip, Reset (zoomed only), Zone (live camera only) ----
+    // ---- full-screen camera bar: Fit/Fill, Mirror, Flip | Reset view (zoomed, or a filled picture dragged off centre) ----
     { Prefs p; Model fc = mk(Mode::FullCam, true, true, p); Menu mm(W, H); mm.render(c, fc, t); save("cam-bar", c, bg);
-      for (int id : {ID_CAM_FIT, ID_CAM_MIRROR, ID_CAM_FLIP, ID_CAM_RESET, ID_CAM_ZONE}) CHECK(findBtn(mm, id));
+      for (int id : {ID_CAM_FIT, ID_CAM_MIRROR, ID_CAM_FLIP, ID_CAM_RESET}) CHECK(findBtn(mm, id));
       { Rect b = findBtn(mm, ID_CAM_FIT)->rect; CHECK(b.y + b.h <= H && b.h >= 52 && b.x >= 0); }
+      {   // four chips, no gap where the removed fifth one was: equal widths, 8 px apart, the group separator before Reset, symmetric side margins
+        const Rect f = findBtn(mm, ID_CAM_FIT)->rect, mi = findBtn(mm, ID_CAM_MIRROR)->rect, fl = findBtn(mm, ID_CAM_FLIP)->rect, rs = findBtn(mm, ID_CAM_RESET)->rect;
+        CHECK(f.w == mi.w && mi.w == fl.w && fl.w == rs.w && f.y == rs.y);
+        CHECK(mi.x - (f.x + f.w) == 8 && fl.x - (mi.x + mi.w) == 8 && rs.x - (fl.x + fl.w) == 8 + G(16, 12));
+        CHECK(f.x == G(16, 12) && std::abs((W - (rs.x + rs.w)) - f.x) <= 4);
+        int n = 0; for (auto& b : mm.buttons()) if (b.rect.y == f.y && b.rect.h == f.h) ++n; CHECK(n == 4); }
       it = mm.activate(ID_CAM_FIT, fc); CHECK(it.kind == Intent::SetCamFill && it.i == 1);
       it = mm.activate(ID_CAM_MIRROR, fc); CHECK(it.kind == Intent::SetCamMirror && it.i == 1);
       it = mm.activate(ID_CAM_FLIP, fc); CHECK(it.kind == Intent::SetCamFlip && it.i == 1);
@@ -157,8 +162,10 @@ int main(int argc, char** argv) {
       p.cam_fill = p.cam_mirror = p.cam_flip = true; p.cam_zoom = 2.5; Model on = mk(Mode::FullCam, true, true, p); mm.render(c, on, t); save("cam-bar-on", c, bg);
       CHECK(mm.activate(ID_CAM_FIT, on).i == 0 && mm.activate(ID_CAM_MIRROR, on).i == 0 && mm.activate(ID_CAM_FLIP, on).i == 0);   // toggles go back
       CHECK(mm.activate(ID_CAM_RESET, on).kind == Intent::ResetCamView);
-      Model off = mk(Mode::FullCam, true, false); mm.render(c, off, t); CHECK(mm.activate(ID_CAM_ZONE, off).kind == Intent::None);   // no live camera: no zone editing
-      mm.render(c, fc, t); it = mm.activate(ID_CAM_ZONE, fc); CHECK(it.kind == Intent::BeginZoneEdit && mm.zoneEditing()); }
+      { Prefs q; q.cam_fill = true; q.cam_pan_y = 0.0; Model pn = mk(Mode::FullCam, true, true, q); mm.render(c, pn, t); save("cam-bar-panned", c, bg);   // Fill, dragged to the top
+        CHECK(mm.activate(ID_CAM_RESET, pn).kind == Intent::ResetCamView); }
+      { Prefs q; q.cam_fill = true; Model ct = mk(Mode::FullCam, true, true, q); mm.render(c, ct, t); CHECK(mm.activate(ID_CAM_RESET, ct).kind == Intent::None); }   // centred: nothing to reset
+      { Prefs q; q.cam_pan_y = 0.0; Model fit = mk(Mode::FullCam, true, true, q); mm.render(c, fit, t); CHECK(mm.activate(ID_CAM_RESET, fit).kind == Intent::None); } }   // Fit shows everything: a stale pan is no reason
 
     // ---- staged preconditioning toggle: 6 bar tiles inside the bar region; OFF and ON must look clearly different (ON = amber tile); a tap asks for the opposite state ----
     {   Menu pm(W, H); Model pa = mk(Mode::FullAA, true, true); pa.precond_shown = true;
@@ -195,7 +202,8 @@ int main(int argc, char** argv) {
       CHECK(x && dbg && x->rect.x < dbg->rect.x && x->rect.x < W / 3 && dbg->rect.x > W / 2);                                       // X left, Debug right
       CHECK(alphaAt(c, 2, 2) == 255 && near(px(c, 2, H / 2), 0x1A, 0x21, 0x30, 2));                                                 // flat navy page (nothing shows through)
       CHECK(x->rect.w == 52 && x->rect.h == 52 && dbg->rect.h == 52 && x->rect.y + x->rect.h <= G(84, 64));                         // header 84 / 64
-      CHECK(m.pageBottom() <= H - G(56, 48)); }                                                                                       // content ends above the footer band
+      CHECK(m.pageBottom() <= H - G(56, 48) - G(48, 32)); }                                                                           // content ends above the footer band, with room to spare
+    { Model sd = md; sd.split_drag_enabled = true; m.render(c, sd, t); save("settings-splitdrag", c, bg); CHECK(m.pageBottom() <= H - G(56, 48) - G(48, 32)); m.render(c, md, t); }   // longer Split hint
     for (int id : {ID_START_AA, ID_START_CAM, ID_START_SPLIT, ID_START_PIP, ID_START_LAST, ID_THEME_AUTO, ID_THEME_DARK, ID_THEME_LIGHT}) CHECK(findBtn(m, id));
     CHECK(!findBtn(m, ID_START_SETTINGS));
     { const UiButton* v = findBtn(m, ID_GPS_VEHICLE); const UiButton* ph = findBtn(m, ID_GPS_PHONE); CHECK(v && ph && v->rect.y == ph->rect.y && v->rect.x < ph->rect.x);   // GPS source row, Vehicle selected by default
@@ -206,7 +214,7 @@ int main(int argc, char** argv) {
       CHECK(t3 && t3->rect.x == G(48, 24) && t3->rect.y > a->rect.y);                                                            // next block below, also full width
       it = m.activate(ID_THEME_LIGHT, md); CHECK(it.kind == Intent::SetTheme && it.i == 2);
       md.light = true; m.render(c, md, t); save("settings-light", c, bg);
-      { int sum = 0; for (int dx = -20; dx <= 20; ++dx) sum += px(c, W / 2 + dx, H - G(140, 100))[0]; CHECK(sum / 41 > 200); }        // light page: bright background (empty band above the footer)
+      { int sum = 0; for (int dx = -20; dx <= 20; ++dx) sum += px(c, W / 2 + dx, H - G(56, 48) - G(48, 32) / 2)[0]; CHECK(sum / 41 > 200); }   // light page: bright background (the band kept free above the footer)
       md.light = false; }
     it = m.activate(ID_START_CAM, md); CHECK(it.kind == Intent::SetStart && it.i == (int)Mode::FullCam && m.screen() == Screen::Settings);
     it = m.activate(ID_START_AA, md); CHECK(it.kind == Intent::SetStart && it.i == (int)Mode::FullAA);
@@ -218,8 +226,6 @@ int main(int argc, char** argv) {
     // a settings page whose start screen is Settings highlights it (and not the mode)
     { Model ss = md; ss.prefs.start_settings = true; m.render(c, ss, t); save("settings-start-settings", c, bg); }
     { Model hw = md; hw.home_wifi = "192.0.2.10"; m.render(c, hw, t); save("settings-home-wifi", c, bg); }   // Home Wi-Fi chip green: on the home network
-    { Model zn = md; zn.prefs.roi = {0.1, 0.1, 0.5, 0.5}; m.render(c, zn, t); save("settings-zone", c, bg);                         // a zone set: "Clear" in the safe-zone row
-      CHECK(findBtn(m, ID_ZONE_RESET) && findBtn(m, ID_ZONE_EDIT) && m.activate(ID_ZONE_RESET, zn).kind == Intent::ResetRoi); }
     { Model np = md; np.phone = false; np.camera = false; m.render(c, np, t); save("settings-nophone", c, bg); }
     m.render(c, md, t);
     // ---- Settings > Experimental: HD calling, hardware video decode, Split divider drag (moved from Debug). X (ID_BACK) returns to Settings ----
@@ -278,6 +284,9 @@ int main(int argc, char** argv) {
         for (int i = 0; i < phones; ++i) { const UiButton* f = findBtn(m, ID_BT_FORGET0 + i);
           CHECK(f && f->rect.h == 52 && f->rect.x + f->rect.w == W - G(48, 24) && f->rect.y >= G(84, 64) && f->rect.y + f->rect.h <= H - G(56, 48) && (!rs || f->rect.y + f->rect.h < rs->rect.y)); }
         CHECK(!findBtn(m, ID_BT_FORGET0 + phones));
+        { const UiButton* pb = findBtn(m, ID_BT_PAIR);                                                                      // "Pair a phone": a full-width row of the Bluetooth section
+          CHECK(pb && pb->rect.x == G(48, 24) && pb->rect.x + pb->rect.w == W - G(48, 24) && pb->rect.h >= 52 && pb->rect.y >= G(84, 64) && (!rs || pb->rect.y + pb->rect.h < rs->rect.y));
+          const UiButton* f0 = findBtn(m, ID_BT_FORGET0); if (pb && f0) CHECK(pb->rect.y + pb->rect.h <= f0->rect.y); }  // right under the radio row, above the phones
         for (auto& b : m.buttons()) if (b.id != ID_NONE) CHECK(b.rect.x >= 0 && b.rect.x + b.rect.w <= W && b.rect.y >= 0 && b.rect.y + b.rect.h <= H);
         for (auto& a : m.buttons()) for (auto& b : m.buttons()) if (a.id != ID_NONE && b.id != ID_NONE && a.id < b.id) CHECK(!a.rect.intersects(b.rect));
         if (phones >= 2) {                                                                                                  // Forget is hit-testable through the router
@@ -310,6 +319,22 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 3; ++i) { Model::BtDevice d; d.name = i == 0 ? "Pixel 9a" : i == 1 ? "Galaxy Z Fold6" : "Moto G Stylus"; d.addr = "AA:BB:CC:DD:EE:0" + std::to_string(i); d.refused = i == 1 ? 4 : 0; mn.bt_phones.push_back(d); }
         m.render(c, mn, t); int shown = 0; while (findBtn(m, ID_BT_FORGET0 + shown)) ++shown;
         CHECK(shown >= 1 && shown <= 3); checkPage(mn, "connections-many", shown); }
+      // ---- Pair a phone: one tap -> Intent::BtPair; the open window shows "Visible for pairing: m:ss left" and redraws once a second ----
+      { m.render(c, cm, t); it = m.activate(ID_BT_PAIR, cm); CHECK(it.kind == Intent::BtPair);
+        it = m.activate(ID_BT_PAIR, cm); CHECK(it.kind == Intent::BtPair);                                                // again: fine (extends the window)
+        Model pw = cm; pw.bt_pairing = 1; pw.bt_pair_until_ms = t + 161000;
+        checkPage(pw, "connections-pairing", 2);
+        CHECK(!m.tick(t + 500) && m.tick(t + 1000));                                                                        // 2:41 -> 2:40
+        m.render(c, pw, t + 1000); CHECK(!m.tick(t + 1500));
+        Model pv = pw; pv.light = true; checkPage(pv, "connections-pairing-light", 2);
+        m.render(c, pw, t + 162000); CHECK(!m.tick(t + 170000));                                                            // ran out: shown as hidden, no more ticking
+        Model ph = cm; ph.bt_pairing = 0; checkPage(ph, "connections-hidden", 2); CHECK(!m.tick(t + 1000));
+        Model pn = cm; pn.bt_pairing = 2; pn.bt_phones.clear(); checkPage(pn, "connections-nophone", 0);
+        Model pm3 = pw; pm3.bt_vehicle_paired = 1; pm3.bt_vehicle_name = "Ford F-150 Lightning";
+        for (int i = 0; i < 3; ++i) { Model::BtDevice d; d.name = "Phone " + std::to_string(i); d.addr = "AA:BB:CC:DD:EE:1" + std::to_string(i); d.refused = i == 1 ? 4 : 0; pm3.bt_phones.push_back(d); }
+        m.render(c, pm3, t); int shown = 0; while (findBtn(m, ID_BT_FORGET0 + shown)) ++shown;
+        CHECK(shown >= 1 && shown <= 3); checkPage(pm3, "connections-pairing-many", shown);
+        it = m.activate(ID_BT_PAIR, pm3); CHECK(it.kind == Intent::BtPair); }
       it = m.activate(ID_BACK, cm); CHECK(m.screen() == Screen::Settings); }
     // Debug page: X left goes back to Settings
     it = m.activate(ID_DEBUG, md); CHECK(it.kind == Intent::OpenDebug && m.screen() == Screen::Debug);
@@ -352,9 +377,9 @@ int main(int argc, char** argv) {
       it = m.activate(ID_DBG_REBOOT, md); CHECK(it.kind == Intent::SysReboot);
       it = m.activate(ID_DBG_RESTART, md); CHECK(it.kind == Intent::None); CHECK(m.tick(t + 9000));           // disarm after 3 s asks for a redraw
       m.render(c, md, t + 9000); }
-    // full-screen camera bar must exist with the Energy page enabled too (regression: "&& !energy_shown" hid Fit/Mirror/Flip/Reset/Zone)
+    // full-screen camera bar must exist with the Energy page enabled too (regression: "&& !energy_shown" hid Fit/Mirror/Flip/Reset)
     { Menu mc(W, H); Model cm = mk(Mode::FullCam, false, true); cm.energy_shown = true; mc.render(c, cm, t);
-      for (int id : {ID_CAM_FIT, ID_CAM_MIRROR, ID_CAM_FLIP, ID_CAM_RESET, ID_CAM_ZONE}) CHECK(findBtn(mc, id)); }
+      for (int id : {ID_CAM_FIT, ID_CAM_MIRROR, ID_CAM_FLIP, ID_CAM_RESET}) CHECK(findBtn(mc, id)); }
     // ---- Energy page (driving / plugged in): opaque navy page, bar on top (full page: it stays), hero from the "Battery" row, list rows above the footer ----
     {   const char* F = "\xc2\xb0" "F";
         auto row = [](const char* l, const char* v, const char* u, int lv = 0) { Model::EnergyRow r; r.label = l; r.value = v; r.unit = u; r.level = lv; return r; };
@@ -432,30 +457,6 @@ int main(int argc, char** argv) {
     m.activate(ID_CLOSE, md); CHECK(m.screen() == Screen::Hidden);
     // start on Settings: the page can be opened with no state underneath
     { Menu ms(W, H); ms.openSettings(); Model nn = mk(Mode::FullAA, false, false); ms.render(c, nn, t); CHECK(ms.screen() == Screen::Settings && c.data()[3] == 255); }
-
-    // ---- safe zone editor, from Settings (returns there) and from the camera bar (returns to the camera) ----
-    m.hide(); m.open(); m.render(c, md, t); m.activate(ID_SETTINGS, md); m.render(c, md, t);
-    CHECK(m.activate(ID_ZONE_RESET, md).kind == Intent::None);                     // disabled: no zone set (full frame)
-    md.cam_view = {160, 0, 960, 720};                                              // 4:3 camera pillarboxed
-    it = m.activate(ID_ZONE_EDIT, md); CHECK(it.kind == Intent::BeginZoneEdit && m.zoneEditing());
-    m.render(c, md, t); save("zone-empty", c, bg);
-    CHECK(m.activate(ID_ZONE_SAVE, md).kind == Intent::None);                      // nothing drawn yet -> cannot save
-    m.zoneDrag(400, 100, true, md); m.zoneDrag(700, 400, false, md); m.zoneDrag(880, 560, false, md);
-    m.render(c, md, t); save("zone-drawn", c, bg);
-    it = m.activate(ID_ZONE_SAVE, md);
-    CHECK(it.kind == Intent::SaveRoi);
-    CHECK(std::abs(it.roi.x - 0.25) < 0.01 && std::abs(it.roi.y - 100.0 / 720) < 0.01 && std::abs(it.roi.w - 0.5) < 0.01 && std::abs(it.roi.h - 460.0 / 720) < 0.01);
-    CHECK(m.screen() == Screen::Settings);
-    m.open(); m.activate(ID_SETTINGS, md); m.render(c, md, t); m.activate(ID_ZONE_EDIT, md);          // clamps to the camera area; reverse drag works
-    m.zoneDrag(1270, 710, true, md); m.zoneDrag(10, 10, false, md); m.render(c, md, t);
-    it = m.activate(ID_ZONE_SAVE, md); CHECK(it.kind == Intent::SaveRoi && it.roi.x >= 0 && it.roi.x + it.roi.w <= 1.0001 && it.roi.w > 0.99);
-    m.open(); m.activate(ID_SETTINGS, md); m.render(c, md, t); m.activate(ID_ZONE_EDIT, md); m.render(c, md, t);
-    it = m.activate(ID_ZONE_CANCEL, md); CHECK(it.kind == Intent::EndZoneEdit && m.screen() == Screen::Settings);
-    { Model fcm = mk(Mode::FullCam, true, true); fcm.cam_view = md.cam_view; Menu mm(W, H); mm.render(c, fcm, t);
-      mm.activate(ID_CAM_ZONE, fcm); CHECK(mm.zoneEditing()); mm.render(c, fcm, t);
-      CHECK(mm.activate(ID_ZONE_CANCEL, fcm).kind == Intent::EndZoneEdit && mm.screen() == Screen::Hidden); }                          // back to the camera
-    m.open(); m.activate(ID_SETTINGS, md); m.render(c, md, t); m.activate(ID_ZONE_EDIT, md); m.noteActivity(t);
-    CHECK(!m.tick(t + 60000) && m.zoneEditing());                                  // the zone editor never auto-hides
 
     // ---- router integration: while idle EVERY touch (right edge included) is the phone's; while awake only the pill buttons are ours ----
     { Menu mm(W, H); mm.render(c, aa, t);

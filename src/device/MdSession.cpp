@@ -899,6 +899,7 @@ bool MdSession::initSsl() {
     }
     // Old head units offer legacy suites; don't restrict beyond defaults.
     SSL_CTX_set_security_level(ctx_, 0);
+    // NOTE: the vehicle's certificate is requested but every chain is accepted: the head unit's identity is NOT authenticated (USB link, inherent to the protocol).
     SSL_CTX_set_verify(ctx_, SSL_VERIFY_PEER, verify_accept_all);
     // Trust anchor only matters if we ever enable real verification.
     if (!config_.md_ca.empty()) SSL_CTX_load_verify_locations(ctx_, config_.md_ca.c_str(), nullptr);

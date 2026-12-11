@@ -28,7 +28,8 @@ public:
         compositor_->setOutputCallback([this](const uint8_t* data, size_t size, uint64_t pts) {
             sendVideoFrame(data, size, pts);
         });
-        io_thread_ = std::thread([this]() { runUsbSession(); });
+        io_exited_ = false;
+        io_thread_ = std::thread([this]() { runUsbSession(); io_exited_ = true; });
     }
 
     void stop() {
@@ -36,6 +37,13 @@ public:
         {
             std::lock_guard<std::mutex> lk(session_m_);
             if (session_) session_->stop();
+        }
+        // The session reader sits in a blocking read() on the bulk-OUT endpoint; with the vehicle absent or silent nothing wakes it and join() would hang until
+        // systemd kills the process. Pull the gadget off the bus (as the silent-vehicle watchdog does), again every 0.5 s in case the thread was between sessions.
+        // (busterb, PR #1)
+        for (int i = 0; i < 100 && io_thread_.joinable() && !io_exited_; ++i) {
+            if (i % 5 == 0) UsbGadget::unbindUdc(config_);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         if (io_thread_.joinable()) io_thread_.join();
         UsbGadget::teardown(config_);
@@ -256,6 +264,7 @@ private:
     std::shared_ptr<HeadUnit> headunit_;
     std::atomic<bool> running_;
     std::thread io_thread_;
+    std::atomic<bool> io_exited_{true};   // the USB session thread has returned (stop() keeps waking its blocked read until then)
     Device::TouchCallback touch_cb_;
     Device::TouchFrameCallback touch_frame_cb_;
     Device::KeyCallback key_cb_;

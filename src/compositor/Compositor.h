@@ -35,7 +35,7 @@ public:
     // Called by Device to receive composed frames to send to Sync 4
     void setOutputCallback(FrameCallback cb);
 
-    // Apply a layout (pad geometry, visibility, camera safe-zone crop) at runtime; no pipeline restart
+    // Apply a layout (pad geometry, visibility, camera crop) at runtime; no pipeline restart
     void applyLayout(const ui::Layout& layout);
 
     // On-screen UI layers (straight-alpha RGBA). Both have FIXED caps for the life of the pipeline; only

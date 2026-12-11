@@ -78,7 +78,8 @@ static long msNow() { static auto t0 = std::chrono::steady_clock::now(); return 
 #define ERR(x) do { std::cerr << "[HuSession] " << x << std::endl; } while (0)
 static int verify_accept_all(int, X509_STORE_CTX*) { return 1; }
 
-HuSession::HuSession(const Config& cfg, int fd) : cfg_(cfg), fd_(fd), vw_(cfg.video_width), vh_(cfg.video_height) {}
+HuSession::HuSession(const Config& cfg, int fd) : cfg_(cfg), fd_(fd), vw_(cfg.video_width), vh_(cfg.video_height) { last_rx_ms_ = msNow(); }
+long HuSession::msSinceLastRx() const { return msNow() - last_rx_ms_.load(); }
 
 HuSession::~HuSession() {
     stop();
@@ -740,6 +741,7 @@ bool HuSession::initSsl() {
     SSL_CTX_set_min_proto_version(ctx_, TLS1_2_VERSION);
     SSL_CTX_set_options(ctx_, SSL_OP_NO_TLSv1_3);
     SSL_CTX_set_security_level(ctx_, 0);
+    // NOTE: the phone's identity is NOT authenticated (inherent to the AA protocol as head units run it); access control is the Wi-Fi AP + HeadUnit's takeover rule.
     SSL_CTX_set_verify(ctx_, SSL_VERIFY_NONE, verify_accept_all);
     if (SSL_CTX_use_certificate_file(ctx_, cfg_.hu_cert.c_str(), SSL_FILETYPE_PEM) <= 0) { ERR("cannot load HU certificate " << cfg_.hu_cert); ERR_print_errors_fp(stderr); return false; }
     if (SSL_CTX_use_PrivateKey_file(ctx_, cfg_.hu_key.c_str(), SSL_FILETYPE_PEM) <= 0) { ERR("cannot load HU key " << cfg_.hu_key); ERR_print_errors_fp(stderr); return false; }

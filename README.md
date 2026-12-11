@@ -64,7 +64,7 @@ The Pi's four USB ports are exactly full: two radios, camera, OBD adapter.
 
 **What you can do with it.** The phone-facing half (the Pi as a wireless head unit) needs no such certificate and is the same ground open-source head units cover. The compositor, the on-screen UI, the two-radio call bridge and the OBD-II poller with its Lightning request table are self-contained and readable. If you have a head unit you can legitimately present a device to, the vehicle side is there too.
 
-**Quality.** It works daily in one truck. It is not a finished product. Since v0.65 it runs as a Buildroot image with a read-only root, A/B slots and signed updates, but there is still no install guide beyond `BUILDING.md`. Releases are squashed snapshots of a private working repository (`vN` tags), so the public history is release-by-release.
+**Quality.** It works daily in one truck. It is not a finished product. Since v0.65 it runs as a Buildroot image with a read-only root, A/B slots and signed updates, but there is still no install guide beyond `BUILDING.md`. Development happens in this repository: the `dev` branch is active development and is pushed often. `main` only moves to releases that have proven themselves in daily use, each tagged `vN`.
 
 **License.** GPL v3, forced by the aasdk dependency and fine by me. Third-party components are listed in `NOTICE.md`; which license covers which directory is in `LICENSE.md`. See `BUILDING.md` for dependencies, the build (Buildroot image or Raspberry Pi OS), the card install and the source layout.
 

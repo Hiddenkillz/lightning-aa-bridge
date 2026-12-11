@@ -10,7 +10,7 @@ static double ms(clk::time_point a) { return std::chrono::duration<double, std::
 int main(int argc, char** argv) {
     const int W = argc > 1 ? atoi(argv[1]) : 1042, H = argc > 2 ? atoi(argv[2]) : 1080;
     Canvas c(W, H); Menu m(W, H);
-    auto mk = [&](Mode mode, bool phone, bool cam) { Model md; md.mode = mode; md.phone = phone; md.camera = cam; md.layout = compute(mode, Prefs(), W, H, 1280, 720, phone, cam); md.cam_view = compute(Mode::FullCam, Prefs(), W, H, 1280, 720, false, true).camera.rect; return md; };
+    auto mk = [&](Mode mode, bool phone, bool cam) { Model md; md.mode = mode; md.phone = phone; md.camera = cam; md.layout = compute(mode, Prefs(), W, H, 1280, 720, phone, cam); return md; };
     struct Case { const char* name; Model m; } cases[] = { {"AA placeholder (no phone), pill idle", mk(Mode::FullAA, false, true)}, {"PiP over AA placeholder, live camera", mk(Mode::Pip, false, true)}, {"PiP, live phone + live camera (normal use)", mk(Mode::Pip, true, true)} };
     int64_t t = 1000;
     for (auto& cs : cases) {

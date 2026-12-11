@@ -345,15 +345,15 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
         auto R = [&](int lo, int hi) { return lo + (int)(rng() % (unsigned)(hi - lo + 1)); };
         auto coord = [&](int lim) { switch (rng() % 8) { case 0: return -(int)(rng() % 5000); case 1: return lim + (int)(rng() % 5000); case 2: return 0; case 3: return lim; case 4: return INT32_MAX; case 5: return INT32_MIN; default: return R(0, lim); } };
-        const char* cmds[] = {"touch","mode","start","camfill","mirror","flip","zoom","zoomreset","corner","size","split","autocam","roi","phone","camera","moving","reverse","dbg","truck","menu","save","bogus","","  ","mode ","zoom nan","split inf","roi a b c d","size 99999999999999999999","truck 99 -1","truck 5 2147483647","menu \xff\xfe","mode pip x y z"};
-        const char* words[] = {"aa","cam","pip","split","settings","debug","zone","hidden","home","nan","inf","-1","0","1","2","3","0.5","9e99","tl","tr","bl","br","s","m","l","xl","on","off","reverse","drive","park","night","day","moving","parked"};
+        const char* cmds[] = {"touch","mode","start","camfill","mirror","flip","zoom","zoomreset","corner","size","split","autocam","campan","phone","camera","moving","reverse","dbg","truck","menu","save","bogus","","  ","mode ","zoom nan","split inf","campan a b","campan nan inf","campan reset","size 99999999999999999999","truck 99 -1","truck 5 2147483647","menu \xff\xfe","mode pip x y z"};
+        const char* words[] = {"aa","cam","pip","split","settings","debug","hidden","home","nan","inf","-1","0","1","2","3","0.5","9e99","tl","tr","bl","br","s","m","l","xl","on","off","reverse","drive","park","night","day","moving","parked"};
         int bad = 0; long long checks = 0; const auto t0 = std::chrono::steady_clock::now();
         auto invariants = [&](int it, const char* what) {
             ++checks; ui::Prefs p = ctl.prefs(); ui::Rect cr = ctl.cameraRect();
             bool ok = std::isfinite(p.pip_frac) && p.pip_frac >= 0.15 && p.pip_frac <= 0.85 && std::isfinite(p.split_ratio) && std::isfinite(p.cam_zoom) && p.cam_zoom >= 1 && p.cam_zoom <= 4 &&
-                      p.cam_cx >= 0 && p.cam_cx <= 1 && p.cam_cy >= 0 && p.cam_cy <= 1 && p.roi.w > 0 && p.roi.h > 0 && p.roi.x >= 0 && p.roi.y >= 0 &&
+                      p.cam_cx >= 0 && p.cam_cx <= 1 && p.cam_cy >= 0 && p.cam_cy <= 1 && p.cam_pan_x >= 0 && p.cam_pan_x <= 1 && p.cam_pan_y >= 0 && p.cam_pan_y <= 1 &&
                       cr.x >= 0 && cr.y >= 0 && cr.x + cr.w <= 1280 && cr.y + cr.h <= 720 && cr.w >= 0 && cr.h >= 0;
-            if (!ok && bad++ < 8) std::cout << "[fuzz] INVARIANT BROKEN at iter " << it << " after " << what << " (mode " << (int)ctl.mode() << "): pip_frac=" << p.pip_frac << " split=" << p.split_ratio << " zoom=" << p.cam_zoom << " cam=(" << p.cam_cx << "," << p.cam_cy << ") roi=" << p.roi.x << "," << p.roi.y << "," << p.roi.w << "," << p.roi.h << " camrect=" << cr.x << "," << cr.y << "," << cr.w << "," << cr.h << std::endl;
+            if (!ok && bad++ < 8) std::cout << "[fuzz] INVARIANT BROKEN at iter " << it << " after " << what << " (mode " << (int)ctl.mode() << "): pip_frac=" << p.pip_frac << " split=" << p.split_ratio << " zoom=" << p.cam_zoom << " cam=(" << p.cam_cx << "," << p.cam_cy << ") pan=" << p.cam_pan_x << "," << p.cam_pan_y << " camrect=" << cr.x << "," << cr.y << "," << cr.w << "," << cr.h << std::endl;
         };
         for (int it = 0; it < iters; ++it) {
             switch (rng() % 10) {
@@ -455,6 +455,62 @@ int main(int argc, char** argv) {
             ctl.stop(); comp->stop();
         }
         std::cout << (bad ? "[reshape] FAILED" : "[reshape] ALL PASSED") << std::endl; return bad ? 1 : 0;
+    }
+    // 4th arg "campan": the camera is trimmed to cover its pane (Split with split_cover, full-screen Fill). A one-finger drag on the camera chooses the visible
+    // part (the picture follows the finger; only the crop OFFSET moves, its size stays), a tap is still a tap (no pan), a double-tap re-centres, touches on the
+    // phone pane still reach the phone, the value is saved; zoomed, the drag pans the zoom instead.
+    if (argc > 4 && std::string(argv[4]) == "campan") {
+        int bad = 0; auto CHK = [&](bool ok, const char* what) { std::cout << "[campan] " << (ok ? "ok   " : "FAIL ") << what << std::endl; if (!ok) ++bad; };
+        auto wait = [&](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+        Config s; s.phone_test = true; s.camera_test = true; s.camera_rtsp = ""; s.video_width = 1280; s.video_height = 720; s.video_fps = 15; s.video_bitrate = 1000000;
+        s.prefs_path = "/tmp/aa-prefs-campan.conf"; s.control_fifo = "/tmp/aa-control-campan"; s.status_path = "/tmp/aa-status-campan.json"; s.split_cover = true;   // camera 640x480 (default)
+        std::remove(s.prefs_path.c_str());
+        auto comp = std::make_shared<Compositor>(s); ui::UiController ctl(s, comp);
+        std::atomic<int> fwd{0}; ctl.setPhoneTouchForwarder([&](const TouchFrame&) { ++fwd; });
+        comp->start(); ctl.start();
+        wait(1200); ctl.command("split 0.5"); ctl.command("mode split"); wait(400);
+        const ui::Rect cr = ctl.cameraRect(); const ui::CropPx c0 = ctl.cameraCrop(); const int h0 = 480 - c0.top - c0.bottom;
+        CHK(ctl.layoutCameraLive() && cr.y == 360 && cr.h == 360 && cr.w == 1280, "Split with cover: the camera covers the 1280x360 pane");
+        CHK(std::abs(c0.top - c0.bottom) <= 2 && h0 < 480 && c0.left == 0 && c0.right == 0, "default: the trimmed picture is centred");
+        auto drag = [&](int x, int y0, int y1) { ctl.onTouch(x, y0, 0); wait(30); const int st = y1 > y0 ? 10 : -10; for (int y = y0 + st; st > 0 ? y <= y1 : y >= y1; y += st) { ctl.onTouch(x, y, 2); wait(20); } ctl.onTouch(x, y1, 1); wait(150); };
+        // a tap is not a drag
+        ctl.onTouch(640, 540, 0); wait(40); ctl.onTouch(646, 548, 2); wait(40); ctl.onTouch(646, 548, 1); wait(500);
+        CHK(ctl.prefs().cam_pan_y == 0.5 && ctl.mode() == ui::Mode::Split, "a tap (8 px wobble) does not move the picture or change the mode");
+        // drag up 100 px past the slop: the picture follows the finger (more of the bottom). 640x480 into 1280:360 -> 37.5% of the height shown, excess 1.667
+        const int f0 = fwd; drag(640, 600, 480);
+        const double expect = 0.5 + (580 - 480) / (360.0 * (1 - 0.375) / 0.375);                // the drag starts at the first step past the 16 px slop (y 580): 100 px of travel
+        const ui::CropPx c1 = ctl.cameraCrop();
+        CHK(std::fabs(ctl.prefs().cam_pan_y - expect) < 0.03, "dragged up ~100 px: pan_y moves by the finger distance / (pane height x excess)");
+        CHK(c1.top > c0.top && 480 - c1.top - c1.bottom == h0, "the crop moved down the picture; its SIZE is unchanged");
+        CHK(fwd == f0 && ctl.mode() == ui::Mode::Split && ctl.screen() != ui::Screen::Settings, "nothing reached the phone, no mode switch, no button fired");
+        // drag far down (twice): clamped at the top of the picture
+        drag(640, 380, 700); drag(640, 380, 700);
+        CHK(ctl.prefs().cam_pan_y == 0.0 && ctl.cameraCrop().top == 0 && 480 - ctl.cameraCrop().top - ctl.cameraCrop().bottom == h0, "dragged down past the end: the top of the picture (pan 0, crop top 0), same size");
+        wait(300); { std::ifstream pf(s.prefs_path); std::string all((std::istreambuf_iterator<char>(pf)), {}); CHK(all.find("cam_pan_y=0\n") != std::string::npos, "saved to prefs.conf on release"); }
+        // double-tap re-centres
+        ctl.onTouch(640, 540, 0); wait(40); ctl.onTouch(640, 540, 1); wait(120); ctl.onTouch(642, 542, 0); wait(40); ctl.onTouch(642, 542, 1); wait(200);
+        CHK(ctl.prefs().cam_pan_y == 0.5 && ctl.cameraCrop().top == c0.top, "double-tap: centred again");
+        // the phone pane is still the phone's (single taps and two-finger gestures)
+        { const int f1 = fwd; ctl.onTouch(640, 100, 0); ctl.onTouch(640, 160, 2); ctl.onTouch(640, 160, 1); wait(100); CHK(fwd >= f1 + 3 && ctl.prefs().cam_pan_y == 0.5, "touches on the phone pane go to the phone, never pan"); }
+        { const int f1 = fwd; TouchFrame a; a.action = 0; a.p.push_back({0, 600, 100}); ctl.onTouchFrame(a);
+          TouchFrame b; b.action = 5; b.index = 1; b.p = {{0, 600, 100}, {1, 700, 200}}; ctl.onTouchFrame(b);
+          TouchFrame mv; mv.action = 2; mv.p = {{0, 590, 90}, {1, 720, 230}}; ctl.onTouchFrame(mv);
+          TouchFrame u1; u1.action = 6; u1.index = 1; u1.p = {{0, 590, 90}, {1, 720, 230}}; ctl.onTouchFrame(u1);
+          TouchFrame u; u.action = 1; u.p = {{0, 590, 90}}; ctl.onTouchFrame(u); wait(100);
+          CHK(fwd >= f1 + 5, "a two-finger gesture on the phone pane is forwarded in full"); }
+        // full-screen camera with Fill: 640x480 into 1280x720 -> 75% of the height shown (excess 1/3). Drag up 140 px -> the bottom of the picture
+        ctl.command("camfill 1"); ctl.command("mode cam"); wait(400);
+        { const ui::CropPx a = ctl.cameraCrop(); const int ha = 480 - a.top - a.bottom; drag(640, 420, 260);
+          const ui::CropPx b = ctl.cameraCrop();
+          CHK(ctl.prefs().cam_pan_y == 1.0 && b.bottom == 0 && 480 - b.top - b.bottom == ha && ctl.mode() == ui::Mode::FullCam, "full-screen Fill: drag up 140 px -> the bottom of the picture (clamped), crop size unchanged"); }
+        // zoomed: the drag pans the zoom (cam_cx/cy), not cam_pan
+        ctl.command("zoom 2"); wait(200); { const double py = ctl.prefs().cam_pan_y, cy = ctl.prefs().cam_cy; drag(640, 300, 420);
+          CHK(ctl.prefs().cam_pan_y == py && ctl.prefs().cam_cy < cy, "zoomed: the drag pans the zoomed view, the visible-part pan stays"); }
+        ctl.command("zoomreset"); wait(200); CHK(ctl.prefs().cam_pan_y == 0.5 && ctl.prefs().cam_zoom == 1.0, "Reset view (zoomreset) also re-centres the visible part");
+        // Fit (letterboxed): nothing is trimmed, a drag changes nothing
+        ctl.command("camfill 0"); wait(300); drag(640, 300, 420); CHK(ctl.prefs().cam_pan_y == 0.5 && ctl.cameraCrop().top == 0, "Fit: no trim, the drag does nothing");
+        ctl.stop(); comp->stop();
+        std::cout << (bad ? "[campan] FAILED" : "[campan] ALL PASSED") << std::endl; return bad ? 1 : 0;
     }
     // 4th arg "splitdrag": the Split divider is dragged. While dragging the phone pane shows its placeholder (never a stretched picture); release commits the
     // size after 700 ms with ONE layout request and the placeholder stays until the phone answers; releasing in the top / bottom 10% switches to the
@@ -847,8 +903,8 @@ int main(int argc, char** argv) {
     ctl.command("menu close"); ctl.command("mode pip"); wait(1.0);
     ctl.command("menu open"); wait(0.5); tap(W / 2 - 200, H / 2 + 120);   // settings again
     wait(0.5);
-    // Safe-zone: Edit... button position is deterministic at 640x360? use command path for the editor instead:
-    ctl.command("roi 0.2 0.1 0.6 0.8"); ctl.command("menu close"); ctl.command("mode pip"); wait(secs); mark("pip-with-roi");
+    ctl.command("menu close"); ctl.command("camfill 1"); ctl.command("campan 0"); ctl.command("mode cam"); wait(secs); mark("cam-fill-top");   // Fill, top of the picture
+    ctl.command("campan reset"); ctl.command("camfill 0"); ctl.command("mode pip"); wait(secs); mark("pip");
     ctl.command("moving 1"); ctl.command("menu open"); wait(1.0); mark("home-moving");
     ctl.command("moving 0"); ctl.command("menu close"); ctl.command("mode split"); wait(secs); mark("split");
     { std::lock_guard<std::mutex> l(om); out.flush(); std::cout << "[test] total frames " << frames << " bytes " << bytes << std::endl; }

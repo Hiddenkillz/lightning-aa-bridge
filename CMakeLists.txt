@@ -112,6 +112,9 @@ target_link_libraries(bt-dbus-test ${GIOUNIX_LIBRARIES} bluetooth pthread)
 
 add_executable(uiblend-test tests/uiblend_test.cpp)
 
+# AP password: configured wins, otherwise one generated password stored on the data partition (src/ApPassword.h)
+add_executable(appass-test tests/appass_test.cpp)
+
 # Protocol loopback: HuSession <-> MdSession over a socketpair (no hardware)
 add_executable(hu-loopback-test tests/hu_loopback_test.cpp src/headunit/HuSession.cpp src/device/MdSession.cpp)
 target_include_directories(hu-loopback-test PRIVATE ${Protobuf_INCLUDE_DIRS})

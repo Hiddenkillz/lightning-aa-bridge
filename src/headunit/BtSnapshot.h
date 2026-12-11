@@ -16,9 +16,13 @@ struct BtSnapshot {
     int vehicle_paired = -1;                  // -1 no vehicle radio, 0 vehicle radio up but nothing paired, 1 paired
     std::string vehicle_name;
     bool vehicle_connected = false;
+    // Phone radio visibility (BtBootstrap's pairing policy): 0 hidden and not pairable (phones are paired; they still connect), 1 a pairing window is open
+    // (pairing_left_ms left, as of when the snapshot was built), 2 visible because no phone is paired yet.
+    int pairing = 2;
+    int pairing_left_ms = 0;
     bool operator==(const BtSnapshot& o) const {
         return phones == o.phones && phone_radio == o.phone_radio && vehicle_radio == o.vehicle_radio && vehicle_paired == o.vehicle_paired
-            && vehicle_name == o.vehicle_name && vehicle_connected == o.vehicle_connected;
+            && vehicle_name == o.vehicle_name && vehicle_connected == o.vehicle_connected && pairing == o.pairing && pairing_left_ms == o.pairing_left_ms;
     }
     bool operator!=(const BtSnapshot& o) const { return !(*this == o); }
 };

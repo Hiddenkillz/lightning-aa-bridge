@@ -27,6 +27,7 @@
 #include "ui/UiController.h"
 #include "obd/Obd.h"
 #include "Config.h"
+#include "ApPassword.h"
 #include "LogRotate.h"
 #include "Trace.h"
 
@@ -66,7 +67,14 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[aa-bridge] Starting up" << std::endl;
 
-    Config config = Config::load("/etc/aa-bridge/aa-bridge.conf");
+    // Image defaults first (/usr/share/aa-bridge/defaults.conf: a builder's own values baked into their image, e.g. from a private overlay; absent in
+    // a stock build), then the card's config on the data partition, key by key on top.
+    Config config = Config::load("/etc/aa-bridge/aa-bridge.conf", Config::load("/usr/share/aa-bridge/defaults.conf", Config(), true), false);
+    {   // AP password: a configured one wins; otherwise the generated one on the data partition (made once, the same file the setup script gives hostapd). Never logged.
+        const appass::Result ap = appass::resolve(config.ap_password);
+        config.ap_password = ap.password;
+        std::cout << "[Wifi] access point password: " << ap.what << " (not logged)" << std::endl;
+    }
     trace::enabled = config.log_trace != 0;
     {   // Settings > Experimental, applied before the Compositor / CallBridge are built; config keys still win when set higher (e.g. forced on in aa-bridge.conf)
         ui::Prefs exp_prefs;
@@ -82,18 +90,19 @@ int main(int argc, char* argv[]) {
             // driver power-cycles the vehicle, and the 3rd boot that never got healthy trips safe mode just the same.
             int unhealthy = 0; { std::ifstream f("/var/lib/aa-bridge/unhealthy-starts"); f >> unhealthy; } ++unhealthy;
             { FILE* f = fopen("/var/lib/aa-bridge/unhealthy-starts", "w"); if (f) { fprintf(f, "%d\n", unhealthy); fflush(f); fsync(fileno(f)); fclose(f); } }   // fsync this file only: a global sync() could stall start-up behind an update download
-            const bool risky = exp_prefs.exp_hw_decode || exp_prefs.exp_hd_calling > 0;
+            const bool risky = exp_prefs.exp_hw_decode || exp_prefs.exp_hw_encode || exp_prefs.exp_hd_calling > 0;
             if (risky && (starts.size() >= 3 || unhealthy >= 3)) {
                 std::cout << "[Experiments] SAFE MODE: " << unhealthy << " starts in a row without healthy video" << std::endl;
                 { std::ofstream f("/var/lib/aa-bridge/unhealthy-starts", std::ios::trunc); f << 0 << "\n"; }
                 std::cout << "[Experiments] SAFE MODE: " << starts.size() << " starts in the last 600 s with experiments on (hw_decode=" << exp_prefs.exp_hw_decode
                           << " hd_calling=" << exp_prefs.exp_hd_calling << "): switching them off in the saved settings" << std::endl;
-                exp_prefs.exp_hw_decode = false; exp_prefs.exp_hd_calling = 0;
+                exp_prefs.exp_hw_decode = false; exp_prefs.exp_hw_encode = false; exp_prefs.exp_hd_calling = 0;
                 ui::UiController::savePrefs(config.prefs_path, exp_prefs);
                 { std::ofstream f("/run/aab-safe-mode"); f << "experiments switched off after " << starts.size() << " starts in 600 s\n"; }
             }
         }
         if (exp_prefs.exp_hw_decode) config.video_hw_decode = 1;
+        if (exp_prefs.exp_hw_encode) config.video_hw_encode = 1;
         config.gps_source = exp_prefs.gps_source;                       // Settings > GPS source (Vehicle / Phone)
         if (exp_prefs.exp_hd_calling > 0) config.bt_hfp_wbs = std::max(config.bt_hfp_wbs, exp_prefs.exp_hd_calling);
         std::cout << "[Experiments] hw_decode=" << config.video_hw_decode << " hd_calling=" << config.bt_hfp_wbs << " (prefs)" << std::endl;
@@ -164,7 +173,7 @@ int main(int argc, char* argv[]) {
     }
     if (config.bt_bootstrap) {                                       // Settings > Connections: live Bluetooth state, and its Forget / Reset Bluetooth buttons
         bt.setSnapshotCallback([&uictl](const BtSnapshot& s) { uictl->setBluetooth(s); });
-        uictl->setBluetoothActionSink([&bt](int kind, std::string addr) { if (kind == 1) bt.forget(addr); else if (kind == 2) bt.reset(); });
+        uictl->setBluetoothActionSink([&bt](int kind, std::string addr) { if (kind == 1) bt.forget(addr); else if (kind == 2) bt.reset(); else if (kind == 3) bt.openPairingWindow(); });
     }
     headunit->setPresenceCallback([&uictl, &bt](bool on) { uictl->setPhonePresent(on); bt.setPhoneActive(on);
         if (on) { std::ofstream f("/run/aab-phone"); } else ::unlink("/run/aab-phone"); });   // presence flag for the optional home-network station script (not part of the public release): it yields to a live phone session

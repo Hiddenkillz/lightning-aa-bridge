@@ -5,10 +5,10 @@
 // What is on screen (all inside the visible window). Design: flat navy pages, 52 px bar tiles, Ford-style layout.
 //   * top centre:  the control bar, icon-only 52x52 tiles: modes (Android, Camera, Window, Split, Energy) | Precondition | Settings. It appears on any
 //                  touch and hides kAwakeMs after the last one (it stays up on the device-owned full pages: full-screen camera, Energy).
-//   * full-screen camera: a bottom bar with the camera controls (Fit/Fill, Mirror, Flip, Reset zoom, Safe zone).
+//   * full-screen camera: a bottom bar with the camera controls (Fit/Fill, Mirror, Flip | Reset view).
 //   * camera window (PiP): Max / Close buttons in the pane's bottom-right corner. Tapping the body does nothing.
 //   * panes without a live source show their placeholder artwork (Android Auto / camera).
-//   * Settings / Experimental / Connections / Debug: flat full-window pages (header with X at the left, hairline rules, footer band).   ZoneEdit: draw the camera safe zone.
+//   * Settings / Experimental / Connections / Debug: flat full-window pages (header with X at the left, hairline rules, footer band).
 #include <cstdint>
 #include <string>
 #include <tuple>
@@ -27,9 +27,8 @@ enum Id : int {
     ID_SIZE_S, ID_SIZE_M, ID_SIZE_L,
     ID_SPLIT_169, ID_SPLIT_33, ID_SPLIT_50, ID_SPLIT_67,
     ID_REV_OFF, ID_REV_ON,
-    ID_ZONE_EDIT, ID_ZONE_RESET, ID_ZONE_CANCEL, ID_ZONE_SAVE, ID_ZONE_CANVAS,
     ID_PANE_MAX, ID_PANE_CLOSE, ID_PANE_PIP,                     // window buttons inside the camera pane
-    ID_CAM_FIT, ID_CAM_MIRROR, ID_CAM_FLIP, ID_CAM_RESET, ID_CAM_ZONE,   // full-screen camera bar
+    ID_CAM_FIT, ID_CAM_MIRROR, ID_CAM_FLIP, ID_CAM_RESET,               // full-screen camera bar
     ID_DBG_GEAR_T = 100, ID_DBG_GEAR_P, ID_DBG_GEAR_R, ID_DBG_GEAR_D,    // Debug page (bench/test builds only): simulated gear
     ID_DBG_DRV_T = 110, ID_DBG_DRV_PARKED, ID_DBG_DRV_MOVING,           // bench/test builds only: simulated driving status
     ID_DBG_NIGHT_T = 120, ID_DBG_NIGHT_DAY, ID_DBG_NIGHT_NIGHT,         // night mode sent to the phone
@@ -43,13 +42,15 @@ enum Id : int {
     ID_EXP_HOMEWIFI_OFF = 167, ID_EXP_HOMEWIFI_ON,
     ID_GPS_VEHICLE = 170, ID_GPS_PHONE,
     ID_EXP_WAKEZONE_OFF = 172, ID_EXP_WAKEZONE_ON,
-    ID_EXP_SPLITCOVER_OFF = 174, ID_EXP_SPLITCOVER_ON,                  // Experimental: the camera fills its Split pane (no letterbox)                      // Experimental: bar wakes only from the top-centre band                                 // Settings: GPS source                      // Experimental: home Wi-Fi link kept up while driving                            // Experimental: hardware video decode
+    ID_EXP_SPLITCOVER_OFF = 174, ID_EXP_SPLITCOVER_ON,
+    ID_EXP_HWENC_OFF = 176, ID_EXP_HWENC_ON,                            // Experimental: hardware H.264 encoder                  // Experimental: the camera fills its Split pane (no letterbox)                      // Experimental: bar wakes only from the top-centre band                                 // Settings: GPS source                      // Experimental: home Wi-Fi link kept up while driving                            // Experimental: hardware video decode
     ID_CONNECTIONS = 178,                                               // Settings header: open Screen::Connections
     ID_BT_FORGET0 = 180,                                                // Connections: "Forget" on bonded phone row 0..3 (two taps within 3 s)
     ID_BT_RESET = 184,                                                  // Connections: Reset Bluetooth (two taps within 3 s)
+    ID_BT_PAIR = 185,                                                   // Connections: "Pair a phone" (one tap): opens the phone radio's pairing window
 };
 
-enum class Screen { Hidden, Home, Settings, Debug, Experimental, Connections, ZoneEdit };   // Home = the control bar, opened (it also stays open on its own in the full-screen camera / Energy)
+enum class Screen { Hidden, Home, Settings, Debug, Experimental, Connections };   // Home = the control bar, opened (it also stays open on its own in the full-screen camera / Energy)
 
 struct Model {
     Mode mode = Mode::FullCam;
@@ -57,7 +58,6 @@ struct Model {
     bool phone = false, camera = false;   // a LIVE video source feeds the phone / camera pane
     Layout layout;                        // pane rectangles in window coordinates (panes without a live source are placeholders)
     bool moving = false;                  // informational only (no lock): vehicle speed state
-    Rect cam_view;                        // where the full (un-cropped) camera frame is shown during zone editing
     bool corner_restore = false;          // the video path copies the phone's pixels into the rounded corners over a live phone: no dark fill needed
     bool pip_corners = false;             // cover the square corners of the live camera PiP with the splash (or a dark fill) so it looks rounded (overlay only: no video-path cost)
     bool pip_dragging = false;            // PiP being dragged: no corner covers (they would trail behind the video; they are drawn again on drop)
@@ -81,6 +81,8 @@ struct Model {
     int bt_vehicle_paired = -1;           // -1 unknown / no vehicle radio, 0 not paired, 1 paired
     std::string bt_vehicle_name;          // the paired vehicle's name
     bool bt_vehicle_connected = false;
+    int bt_pairing = -1;                  // phone radio: -1 unknown (no Bluetooth), 0 hidden (phones paired), 1 pairing window open, 2 visible (no phone paired yet)
+    int64_t bt_pair_until_ms = 0;         // bt_pairing 1: when the window closes (same clock as render's now_ms)
     std::string home_wifi;                // home Wi-Fi station address when the Pi is on the home network (home mode); empty = not connected
     std::string software_line;            // Debug SOFTWARE row: "buildroot-20250101  slot A" (empty on the Pi OS card: no slots)
     std::string update_staged;            // version of a staged update waiting in the other slot (empty = none); shows the "Restart into ..." button
@@ -93,13 +95,12 @@ struct Model {
 };
 
 struct Intent {
-    enum Kind { None, SetMode, SetStart, SetStartSettings, SetStartLast, SetCorner, SetSize, SetSplit, SetAutoCam, ResetRoi, SaveRoi, BeginZoneEdit, EndZoneEdit,
+    enum Kind { None, SetMode, SetStart, SetStartSettings, SetStartLast, SetCorner, SetSize, SetSplit, SetAutoCam,
                 SetCamFill, SetCamMirror, SetCamFlip, ResetCamView, OpenDebug, SetDbgGear, SetDbgDriving, SetDbgNight, SetPrecond, SysRestart, SysReboot, SysApplyUpdate, SetTheme, SetSplitDrag,
-                SetExpHdCalling, SetExpHwDecode, SetExpHomeWifi, SetGpsSource, SetExpWakeZone, SetExpSplitCover,
-                BtForget, BtReset } kind = None;
+                SetExpHdCalling, SetExpHwDecode, SetExpHomeWifi, SetGpsSource, SetExpWakeZone, SetExpSplitCover, SetExpHwEncode,
+                BtForget, BtReset, BtPair } kind = None;
     int i = 0;                            // mode / corner / size enum value, or bool; BtForget: index into Model::bt_phones
     double d = 0;                         // split ratio
-    Roi roi;                              // SaveRoi
 };
 
 class Menu {
@@ -108,7 +109,6 @@ public:
     Menu(int W, int H) : W_(W), H_(H), s_(H / 720.0) {}
 
     Screen screen() const { return screen_; }
-    bool zoneEditing() const { return screen_ == Screen::ZoneEdit; }
 
     // Draw everything for the current state into `c` (cleared first) and rebuild the hit areas.
     void render(Canvas& c, const Model& m, int64_t now_ms);
@@ -129,7 +129,6 @@ public:
     bool noteActivity(int64_t now_ms) { const bool woke = !awakeAt(now_ms) && !fullPage(mode_); last_activity_ = now_ms; return woke; }
     void setPressed(int id) { pressed_ = id; }
     Intent activate(int id, const Model& m);                    // a completed tap on widget `id`
-    void zoneDrag(int x, int y, bool start, const Model& m);    // drag inside ZoneEdit (output px)
     bool tick(int64_t now_ms);                                  // returns true when the picture needs a redraw
 
     void open() { screen_ = Screen::Home; }
@@ -168,13 +167,11 @@ private:
     bool last_awake_ = false;
     Mode mode_ = Mode::FullCam;                                 // from the last build (tick() needs to know if the bar is persistent)
     int page_bottom_ = 0;
+    int64_t pair_until_ = 0; int64_t pair_shown_s_ = -1;   // Connections: pairing window end / the seconds left last drawn (the countdown redraws once a second)
     Rect bar_; std::vector<Rect> bar_divs_;        // control bar panel and its 1x32 group separators
     std::vector<Widget> widgets_;
     std::vector<std::pair<Rect, std::string>> labels_;
     std::vector<UiButton> buttons_;
-    // zone editor draft (output px)
-    bool zone_from_settings_ = true;                            // where Cancel/Save return to (Settings page, or the camera bar)
-    bool zone_has_ = false; int zx0_ = 0, zy0_ = 0, zx1_ = 0, zy1_ = 0, ax_ = 0, ay_ = 0;
 };
 
 }  // namespace ui
