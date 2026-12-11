@@ -1,5 +1,5 @@
 // WifiWatch: copies hostapd's station events (join / leave / AP up) into the main log, next to the [Bt] and [HuSession] lines, so one file tells the whole phone story.
-// Why: truck 33 showed the phone "joined Wi-Fi" yet never opened the TCP session (twice), and the Pi had no idea whether the phone associated, was kicked, or left on its own.
+// Why: testing showed the phone "joined Wi-Fi" yet never opened the TCP session (twice), and the Pi had no idea whether the phone associated, was kicked, or left on its own.
 // hostapd already writes /var/log/aa-bridge-hostapd.log (setup script, -f); this only reads it (starting at its current end), so it cannot disturb the AP. Read-only, one thread.
 #pragma once
 #include <atomic>

@@ -1,4 +1,4 @@
-// Regression test for truck test 6: access units that start with an AUD (as h264parse alignment=au emits) must still yield SPS/PPS.
+// Regression test (seen in vehicle testing): access units that start with an AUD (as h264parse alignment=au emits) must still yield SPS/PPS.
 #include "../src/device/AnnexB.h"
 #include <cstdio>
 #include <string>

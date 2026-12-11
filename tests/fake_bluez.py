@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fake BlueZ for tests/bt_dbus_test.sh: just enough of org.bluez on a PRIVATE bus (DBUS_SYSTEM_BUS_ADDRESS) to exercise src/headunit/BtBootstrap.cpp.
 
-  --connect-profile hang|unavailable|already|ok   what Device1.ConnectProfile(HSP AG) does ("hang": never answers in time, like truck 28)
+  --connect-profile hang|unavailable|already|ok   what Device1.ConnectProfile(HSP AG) does ("hang": never answers in time, as seen in testing)
   --hang-secs N          how long "hang" holds the call before answering (the client gives up after 15 s)
   --phone-at SECS        at this time the fake phone connects: Connected=true + Profile1.NewConnection on the AA Wireless profile (-1: never)
   --device-connected     the paired phone is already Connected at start (Bluetooth up, but it never opens the AA Wireless profile)

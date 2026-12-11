@@ -6,7 +6,7 @@
 
 // Split an Annex-B access unit into parameter sets (SPS/PPS, NAL 7/8) and picture data (everything else).
 // Access-unit delimiters (NAL 9) are dropped: h264parse alignment=au emits one first in EVERY access unit, and the
-// old "SPS/PPS must be leading" logic mistook that for "no config" and silently discarded every frame (truck test 6).
+// old "SPS/PPS must be leading" logic mistook that for "no config" and silently discarded every frame (seen in testing).
 inline void splitAnnexB(const uint8_t* d, size_t n, std::string& cfg, std::string& pic) {
     cfg.clear(); pic.clear();
     std::vector<size_t> starts;                       // offset of each start code's first byte

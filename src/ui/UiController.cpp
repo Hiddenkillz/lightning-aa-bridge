@@ -728,8 +728,8 @@ void UiController::dragPipLocked(int ox, int oy, int action) {
         // The overlay only changes while dragging when the PiP is a PLACEHOLDER (camera absent: its artwork moves with it). A live picture is moved
         // by the mixer pad alone; re-rendering + converting the window overlay per step (30/s) saturated a Pi core and backed up the touch path.
         // The overlay DOES change while dragging when something is drawn around/under the PiP by the overlay: its own placeholder art (camera absent), OR the Android Auto
-        // placeholder (no phone) which has a hole cut where the live camera is (truck 29: the hole stayed behind and the art covered the moving camera).
-        // The gap adapts to what a refresh really costs (truck 29: 25-160 ms on the Pi, with the encoder running) so the refreshes use at most about a third of the time.
+        // placeholder (no phone) which has a hole cut where the live camera is (seen in testing: the hole stayed behind and the art covered the moving camera).
+        // The gap adapts to what a refresh really costs (seen in testing: 25-160 ms on the Pi, with the encoder running) so the refreshes use at most about a third of the time.
         if (!layout_.camera.live || (!layout_.phone.live && !comp_->baseArt())) {
             const int64_t now = nowMs();
             if (now - pipd_render_ms_ >= pipd_gap_ms_) {
@@ -753,7 +753,7 @@ void UiController::dragPipLocked(int ox, int oy, int action) {
 }
 
 // Pinch/drag fire at the touch rate (60-100 Hz); every layout apply reconfigures the video pads and the crop. Applying at most every 60 ms (the loop flushes the last one)
-// keeps the mixer from falling behind (truck 34: mixer lag grew to 9 s during zoom/pan with the camera flapping).
+// keeps the mixer from falling behind (seen in testing: mixer lag grew to 9 s during zoom/pan with the camera flapping).
 void UiController::zoomApplyLocked() {
     const int64_t now = nowMs();
     if (now - zoom_apply_ms_ >= 60) { zoom_apply_ms_ = now; zoom_dirty_ = false; applyLayoutOnlyLocked(); } else zoom_dirty_ = true;

@@ -1,6 +1,6 @@
 #pragma once
 // Protocol trace gate. Every received/sent AAP frame used to be logged (hex dumps): 81% of all log bytes, ~9 KB/s of constant SD-card writes
-// (measured on truck test 25: 7 of 8.8 MB per 16 min). Day to day those lines are noise, so the trace is OFF by default and each session
+// (measured in vehicle testing: 7 of 8.8 MB per 16 min). Day to day those lines are noise, so the trace is OFF by default and each session
 // gets a small free budget at its start so the handshake is still fully logged. `log_trace=1` in aa-bridge.conf turns it all back on.
 #include <atomic>
 namespace trace {

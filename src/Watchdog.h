@@ -1,5 +1,5 @@
 // Process-level safety nets so the box can sit in a truck unattended.
-//  * LagGuard      : the mixer output timeline falling minutes behind real time (truck 27/32) is unusable and does not heal; restart the process
+//  * LagGuard      : the mixer output timeline falling minutes behind real time (seen in testing) is unusable and does not heal; restart the process
 //                    (USB re-enumerates, pipelines are rebuilt) once the lag has stayed above a limit for a while.
 //  * SdNotify      : raw systemd notify (no libsystemd): READY=1 / WATCHDOG=1 over $NOTIFY_SOCKET.
 //  * HangWatchdog  : pings systemd's watchdog only while the video pipeline is still producing frames; if everything wedges (deadlock, D-state, GStreamer hang)

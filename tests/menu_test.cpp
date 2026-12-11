@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
       CHECK(mx && cl && !findBtn(mm, ID_PANE_PIP));
       CHECK(cl->rect.x + cl->rect.w == cr.x + cr.w - 10 && cl->rect.y + cl->rect.h == cr.y + cr.h - 10 && mx->rect.x + mx->rect.w + 8 == cl->rect.x);   // bottom-right, inset 10, 8 apart
       CHECK(mx->rect.w == 52 && mx->rect.h == 52 && cl->rect.w == 52 && cl->rect.h == 52);
-      { Prefs bp; bp.pip_py = 1.0; Model pr = mk(Mode::Pip, true, false, bp); pr.precond_shown = true; pr.precond = 1; pr.energy_shown = true;   // as the prototype's "pip" capture
+      { Prefs bp; bp.pip_py = 1.0; Model pr = mk(Mode::Pip, true, false, bp); pr.precond_shown = true; pr.precond = 1; pr.energy_shown = true;   // PiP with the precondition and energy rows shown
         Menu mp(W, H); mp.noteActivity(t); mp.render(c, pr, t); save("pip", c, bg);                                                              // (camera art stands in for the video)
         const Rect r = pr.layout.camera.rect; CHECK(alphaAt(c, r.x, r.y + r.h - 1) < 255 && alphaAt(c, r.x + r.w / 2, r.y + r.h / 2) == 255);   // rounded corner
         CHECK(near(px(c, findBtn(mp, ID_PRECOND)->rect.x + 26, findBtn(mp, ID_PRECOND)->rect.y + 3), 0xF2, 0xB5, 0x3A)); }                    // Precondition on: amber tile
@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
       { const UiButton* r = findBtn(m, ID_EXP_HWDEC_ON); CHECK(r && r->rect.x == G(48, 24) && r->rect.w == W - 2 * G(48, 24) && r->rect.h >= 62); }
       { Model on = md; on.prefs.exp_hw_decode = true; on.prefs.exp_home_wifi = true; m.render(c, on, t); save("experimental-on", c, bg);
         CHECK(findBtn(m, ID_EXP_HWDEC_OFF) && !findBtn(m, ID_EXP_HWDEC_ON) && findBtn(m, ID_EXP_HOMEWIFI_OFF)); CHECK(m.pageBottom() <= H - G(56, 48)); }
-      { Model ex = md; ex.prefs.exp_home_wifi = true; m.render(c, ex, t); save("experimental", c, bg); }                         // as the prototype: Home Wi-Fi on
+      { Model ex = md; ex.prefs.exp_home_wifi = true; m.render(c, ex, t); save("experimental", c, bg); }                         // Home Wi-Fi on
       it = m.activate(ID_EXP_HD_PROBE, md); CHECK(it.kind == Intent::SetExpHdCalling && it.i == 1);
       it = m.activate(ID_EXP_HD_ON, md); CHECK(it.kind == Intent::SetExpHdCalling && it.i == 2);
       it = m.activate(ID_EXP_HD_OFF, md); CHECK(it.kind == Intent::SetExpHdCalling && it.i == 0);

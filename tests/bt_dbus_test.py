@@ -3,7 +3,7 @@
 
   tests/bt_dbus_test.py <scenario|all> <path to bt-dbus-test (aarch64)> <sysroot>
 Scenarios:
-  hang     ConnectProfile hangs (truck 28) and the phone connects 4 s into the hang: our NewConnection reply must still be prompt and the Wi-Fi handoff must complete.
+  hang     ConnectProfile hangs (seen in testing) and the phone connects 4 s into the hang: our NewConnection reply must still be prompt and the Wi-Fi handoff must complete.
   normal   ConnectProfile fails at once, phone connects: handoff completes.
   bounce   phone is Bluetooth-connected but never opens the AA Wireless profile: the link is bounced (Disconnect, then Connect) a few times, capped at 4.
 Pairing policy of the phone radio (see BtBootstrap.h):

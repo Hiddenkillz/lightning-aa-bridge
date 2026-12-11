@@ -70,7 +70,7 @@ struct Config {
     std::string obd_port;                 // serial device; empty = first /dev/serial/by-id/*
     int  obd_baud              = 115200;
     bool obd_log_raw           = false;   // log every request/reply (first drive)
-    // Truck-silence watchdog: Sync 4 can stop talking while the USB link stays "configured" (truck 29: engine start, 104 s of silence, never recovered). After this many seconds
+    // Truck-silence watchdog: Sync 4 can stop talking while the USB link stays "configured" (seen in testing: engine start, 104 s of silence, never recovered). After this many seconds
     // without ANY frame from the truck the session ends and the USB gadget is re-attached (as if the cable were unplugged and replugged). 0 = off.
     int truck_silence_s        = 15;      // after the truck has been heard from (it pings once a second)
     bool pip_corners           = true;    // rounded PiP corners drawn by the overlay (splash/dark corner covers); cheap, replaces the A420 mixer path
@@ -80,7 +80,7 @@ struct Config {
     bool relay_control         = true;    // carry raw control messages: battery status, call availability, audio focus, voice-session button
     bool nav_require_start     = false;   // navigation relay waits for the vehicle's Start before anything flows (strict); default: tolerant (see NavRelay.h)
     bool split_reshape         = true;    // Split layout: ask the phone to lay its UI out for a 16:9 top pane (UpdateUiConfig margins); no reply in 2 s -> scaled/letterboxed fallback
-    int  split_touch_region    = 1;       // touch space the phone gets in the reshaped split: 1 = the pane's own size (the phone's UI region; truck 34: 0 sent y up to 1019 into a 586 px UI = no touch), 0 = the whole window
+    int  split_touch_region    = 1;       // touch space the phone gets in the reshaped split: 1 = the pane's own size (the phone's UI region; seen in testing: 0 sent y up to 1019 into a 586 px UI = no touch), 0 = the whole window
     int  mic_max_unacked       = 1;       // MicrophoneRequest.max_unacked sent to the vehicle
     bool bt_pair_proxy         = false;   // answer the vehicle's Bluetooth service channel with a Bluetooth address (the dongle if present, else the onboard radio) so it pairs/links a phone for calls (experimental)
     std::string bt_phone_adapter;         // Bluetooth address of the adapter that faces the PHONE (empty = the first non-USB adapter, i.e. the onboard radio)
@@ -155,14 +155,14 @@ struct Config {
     int lag_guard_hold_s       = 20;
     int hang_watchdog_s        = 45;      // no encoded frame for this long => stop pinging the systemd watchdog (0 = off)
     bool wifi_watch            = true;    // echo hostapd station events (join/leave/AP up) into the main log
-    int truck_silence_early_s  = 5;       // truck heard from but quiet this long while the session is younger than truck_silence_early_window_s (boot race, truck 33): dead already
+    int truck_silence_early_s  = 5;       // truck heard from but quiet this long while the session is younger than truck_silence_early_window_s (boot race, seen in testing): dead already
     int truck_silence_early_window_s = 40;
     int truck_silence_start_s  = 30;      // truck never heard from since the session began
     // The Android Auto splash (phone absent) is the VIDEO base layer under the camera instead of art painted on the overlay with a hole cut for the camera: a hole has to be
-    // redrawn whenever the PiP moves and visibly trailed the camera (truck 31). 0 = the old overlay painting.
+    // redrawn whenever the PiP moves and visibly trailed the camera (seen in testing). 0 = the old overlay painting.
     bool base_art              = true;
     // Rounded PiP corners: the camera carries an alpha mask and the mixer outputs A420 (needs base_art). 0 = square corners (old video path).
-    bool pip_round             = false;   // A420 mixer path: cost ~1 core on the Pi (truck 32). Superseded by pip_corners (overlay); kept only for experiments
+    bool pip_round             = false;   // A420 mixer path: cost ~1 core on the Pi (seen in testing). Superseded by pip_corners (overlay); kept only for experiments
     bool truck_silence_exit    = true;    // last resort: exit the process (systemd restarts it) if the stuck reader does not wake 8 s after the truck was declared dead
     int camera_wait_s          = 10;
     int camera_udp_port        = 0;       // >0: receive RTP from udp://:PORT instead of rtspsrc (testing / bench)

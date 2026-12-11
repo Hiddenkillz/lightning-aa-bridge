@@ -1,4 +1,4 @@
-// Truck-silence watchdog (truck 29: at engine start Sync 4 sent one ping and then NOTHING for 104 s while the USB link stayed "configured";
+// Truck-silence watchdog (seen in testing: at engine start Sync 4 sent one ping and then NOTHING for 104 s while the USB link stayed "configured";
 // the session never ended, so the Pi never re-attached and the truck never came back).
 //   case 1: the peer never says anything            -> session must end by itself after truck_silence_start_s
 //   case 2: the peer sends one valid frame, then is silent -> session must end after truck_silence_s, and report WHY

@@ -308,7 +308,7 @@ void HuSession::sendServiceDiscoveryResponse() {
         auto* is = s->mutable_input_source_service();
         for (int kc : {3, 4, 19, 20, 21, 22, 23, 84, 85, 86, 87, 88, 126, 127}) is->add_keycodes_supported(kc);   // HOME BACK dpad SEARCH media keys
         auto* ts = is->add_touchscreen();
-        ts->set_type(ins::CAPACITIVE);          // unspecified type may be read as single-touch (two-finger gestures were ignored in truck test 15)
+        ts->set_type(ins::CAPACITIVE);          // unspecified type may be read as single-touch (two-finger gestures were ignored in testing)
         ts->set_width(vw_ - (win_w_ > 0 ? vw_ - win_w_ : cfg_.hu_width_margin)); ts->set_height(vh_ - (win_h_ > 0 ? vh_ - win_h_ : cfg_.hu_height_margin));
     }
     {   // sensors: driving status + night mode (supplied by the bridge from the vehicle's state), location and the relayed vehicle sensors
@@ -382,7 +382,7 @@ void HuSession::onVideo(uint16_t id, const uint8_t* p, size_t n) {
         LOG("video SETUP type=" << (int)su.type() << " -> CONFIG ready, max_unacked 4");
         enqueue(CH_VIDEO, true, 0x8003, cf.SerializeAsString());
         {   // Like a real head unit (Sync 4 does this to us): tell the phone, unprompted, that it owns the screen. Without it a phone in
-            // first-time "finish setup on the car's screen" state never asks for focus and never starts streaming (truck test 13).
+            // first-time "finish setup on the car's screen" state never asks for focus and never starts streaming (seen in testing).
             med::video::message::VideoFocusNotification f;
             f.set_focus(med::video::message::VIDEO_FOCUS_PROJECTED); f.set_unsolicited(true);
             LOG("video focus: PROJECTED (unsolicited, as a real head unit)");

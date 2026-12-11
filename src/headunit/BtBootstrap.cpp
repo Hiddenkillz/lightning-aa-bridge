@@ -205,7 +205,7 @@ private:
     }
     // Non-blocking BlueZ call. EVERYTHING that talks to a phone (ConnectProfile, Disconnect, Connect) must be asynchronous: this GLib loop also has to answer
     // BlueZ's Profile1.NewConnection when the phone opens the AA Wireless profile. With synchronous calls a ConnectProfile to an unreachable phone blocked the loop
-    // for its whole 15 s timeout, over and over (truck 28: the phone's connection was answered up to 28 s late, reproduced by tests/bt_dbus_test.py).
+    // for its whole 15 s timeout, over and over (seen in testing: the phone's connection was answered up to 28 s late, reproduced by tests/bt_dbus_test.py).
     struct Async { Impl* self; std::string what, dev; std::chrono::steady_clock::time_point t0; std::function<void(bool, bool)> done; };
     std::string last_err_;                       // message of the D-Bus error that just completed (GLib thread only)
     void callAsync(const std::string& path, const char* iface, const char* method, GVariant* args, int timeout_ms, const std::string& what, const std::string& dev,
@@ -335,7 +335,7 @@ private:
     void registerProfile(const char* path, const char* uuid, const char* name, bool withChannel) {
         GVariantBuilder b; g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
         g_variant_builder_add(&b, "{sv}", "Name", g_variant_new_string(name));
-        if (withChannel) g_variant_builder_add(&b, "{sv}", "Role", g_variant_new_string("server"));      // the HSP profile keeps the default role (client+server): with "server" BlueZ refuses to ConnectProfile out to the phone (55 of 55 nudges failed "profile-unavailable" in truck 36)
+        if (withChannel) g_variant_builder_add(&b, "{sv}", "Role", g_variant_new_string("server"));      // the HSP profile keeps the default role (client+server): with "server" BlueZ refuses to ConnectProfile out to the phone (55 of 55 nudges failed "profile-unavailable" in testing)
         g_variant_builder_add(&b, "{sv}", "RequireAuthentication", g_variant_new_boolean(FALSE));
         g_variant_builder_add(&b, "{sv}", "RequireAuthorization", g_variant_new_boolean(FALSE));
         if (withChannel) g_variant_builder_add(&b, "{sv}", "Channel", g_variant_new_uint16(8));

@@ -3,7 +3,7 @@
 //
 // Why: the compositor converts every pad to its output format on EVERY output frame. A full-frame RGBA UI layer (placeholder, Settings, ...) cost
 // ~140% of a Pi core per second even when nothing changed, the mixer fell below 30 fps, its timeline fell behind real time and the whole UI lagged by
-// minutes (truck test 27). The UI only changes on a touch, so: convert RGBA -> YUV+alpha ONCE per change (YuvaLayer::fromRgba) and per frame only copy
+// minutes (seen in testing). The UI only changes on a touch, so: convert RGBA -> YUV+alpha ONCE per change (YuvaLayer::fromRgba) and per frame only copy
 // the opaque spans / blend the translucent pixels into the I420 frame (blendInto). Opaque full-window pages cost a few memcpy()s per frame.
 //
 // Colour: BT.601 limited range, same as GStreamer's videoconvert default for RGB -> I420. Alpha is straight (non-premultiplied), like GStreamer RGBA.

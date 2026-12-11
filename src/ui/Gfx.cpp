@@ -10,7 +10,7 @@
 namespace ui {
 
 // Two weights of one family (Lato Regular / Bold). Sizes are CSS-like: px = the em size (stbtt_ScaleForMappingEmToPixels), so a 24 px label here is
-// the same size as font-size:24px in the HTML prototype.
+// the same size as CSS font-size:24px.
 static stbtt_fontinfo& font(bool bold) {
     static stbtt_fontinfo reg, bld;
     static bool ok = false;

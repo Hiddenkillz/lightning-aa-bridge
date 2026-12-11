@@ -190,7 +190,7 @@ private:
                 ::close(out_fd);
                 ::close(in_fd);
                 if (silent && running_) {
-                    // Sync 4 stopped talking but never dropped the link (engine start, truck 29). Do what unplugging and replugging the cable does: pull the
+                    // Sync 4 stopped talking but never dropped the link (engine start, seen in testing). Do what unplugging and replugging the cable does: pull the
                     // gadget off the bus, tear it down, and let the outer loop run the whole cold-start sequence again (default identity -> accessory).
                     ++reattach_count_;
                     const int pause_s = 2 + std::min(10, reattach_count_ - 1) * 2;      // 2 s, then a little longer each time so a dead port is not hammered

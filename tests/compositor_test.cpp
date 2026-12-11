@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
         if (comp->baseArt()) CHK(alphaArt == 0, "the splash is NOT painted on the overlay (overlay is transparent there)");
         std::cout << (bad ? "[base] FAILED" : "[base] ALL PASSED") << std::endl; return bad ? 1 : 0;
     }
-    // 4th arg "pillcheck": truck-26 scenario end to end. Real Compositor + UI at the truck configuration (1920x1080, synthetic camera, NO phone, AA placeholder
+    // 4th arg "pillcheck": a scenario seen in testing, end to end. Real Compositor + UI at the truck configuration (1920x1080, synthetic camera, NO phone, AA placeholder
     // showing), a touch, and the ENCODED output is decoded again (offline, after the run: emulated 1080p decoding is slower than real time) so we look at
     // what Sync 4 would show: does the pill appear on touch, and go away later?
     if (argc > 4 && std::string(argv[4]) == "pillcheck") {
@@ -605,7 +605,7 @@ int main(int argc, char** argv) {
         }
         std::cout << (bad ? "[precond] FAILED" : "[precond] ALL PASSED") << " (" << bad << " failures)" << std::endl; return bad ? 1 : 0;
     }
-    // 4th arg "pipdrag": truck 29 bug. NO phone connected: the Android Auto placeholder covers the window (opaque art) with a hole cut where the live camera PiP is.
+    // 4th arg "pipdrag": a bug seen in testing. NO phone connected: the Android Auto placeholder covers the window (opaque art) with a hole cut where the live camera PiP is.
     // While the PiP is dragged the hole must follow it, otherwise the art covers the camera and the "frame" stays behind. Also: free placement (no corner snap),
     // and the PiP can never be made smaller than the size it starts at.
     if (argc > 4 && std::string(argv[4]) == "pipdrag") {
@@ -668,7 +668,7 @@ int main(int argc, char** argv) {
         auto wait = [&](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
         auto fr = [&](int act, int idx, std::vector<TouchPointer> p) { TouchFrame f; f.action = act; f.index = idx; f.p = std::move(p); ctl.onTouchFrame(f); };
         wait(1500); ctl.command("size 0.30"); ctl.command("corner br"); ctl.command("mode pip"); wait(300);
-        // REAL-USE case (truck 28): the pill is open (menu state Home) when the pinch starts, e.g. right after choosing PiP in the pill, and every touch
+        // REAL-USE case (seen in testing): the pill is open (menu state Home) when the pinch starts, e.g. right after choosing PiP in the pill, and every touch
         // restarts its timer so it never closes while the user keeps touching. The pinch must work then too.
         ctl.command("menu open"); wait(200); fwd.clear();
         fr(0, 0, {{0, 520, 600}}); fr(5, 1, {{0, 520, 600}, {1, 600, 650}});
@@ -804,7 +804,7 @@ int main(int argc, char** argv) {
         std::cout << (bad ? "[gest] FAILED" : "[gest] ALL PASSED") << std::endl;
         return bad ? 1 : 0;
     }
-    // 4th arg "static": exactly the truck-test-6 situation (no phone, no camera, 30 fps, 720p): print per-frame NAL types
+    // 4th arg "static": exactly the situation of the AnnexB regression (tests/annexb_test.cpp) (no phone, no camera, 30 fps, 720p): print per-frame NAL types
     if (argc > 4 && std::string(argv[4]) == "static") {
         Config s; s.calib = (argc > 5 && std::string(argv[5]) == "calib"); s.phone_test = false; s.camera_test = false; s.camera_rtsp = ""; s.video_width = 1280; s.video_height = 720; s.video_fps = 30; s.video_bitrate = 4000000;
         if (const char* ml = getenv("AA_MIX_LATENCY")) s.mix_latency_ms = atoi(ml);
@@ -830,7 +830,7 @@ int main(int argc, char** argv) {
         ctl.setTouchGeometry(1200, 1244);
         if (argc > 7) ctl.command(std::string("mode ") + argv[7]);     // argv[7] = aa|cam|pip|split: start in that layout
         // argv[6] = "feed:/path/file.h264": push a REAL Annex-B H.264 stream (AUD-delimited access units) through pushPhoneFrame, with a
-        // phone-style absolute timestamp, like HuSession does. Reproduces the truck-12 bug (phone frames never reached the output).
+        // phone-style absolute timestamp, like HuSession does. Reproduces a bug seen in testing (phone frames never reached the output).
         std::thread feeder;
         if (argc > 6 && std::string(argv[6]).rfind("feed:", 0) == 0) {
             std::ifstream f(std::string(argv[6]).substr(5), std::ios::binary); std::vector<uint8_t> all((std::istreambuf_iterator<char>(f)), {});

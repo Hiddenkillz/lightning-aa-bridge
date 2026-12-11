@@ -95,7 +95,7 @@ void MdSession::run() {
     if (getenv("AA_FORENSICS_TEST")) dumpQuietForensics(0);          // test hook: show what the dump looks like (never set in production)
     LOG("session started; waiting for VERSION_REQUEST from head unit");
     writer_ = std::thread([this]() { writerLoop(); });
-    // The watchdog has its OWN thread: on the real USB endpoint poll() always says "readable" and read() then blocks inside FunctionFS (truck 30: tid in ffs_epfile_io),
+    // The watchdog has its OWN thread: on the real USB endpoint poll() always says "readable" and read() then blocks inside FunctionFS (seen in testing: tid in ffs_epfile_io),
     // so the reader loop never reaches its poll timeout and nothing in it can notice a dead truck.
     watchdog_ = std::thread([this]() { while (running_) { for (int i = 0; i < 4 && running_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50)); if (running_) checkSilence(); } });
     readerLoop();                   // blocks until the session ends
@@ -112,7 +112,7 @@ void MdSession::stop() {
     tx_cv_.notify_all();
 }
 
-// Truck-silence watchdog. Sync 4 sometimes stops talking while the USB link stays "configured" (truck 29: engine start, ping at 284.4 s, then NOTHING for 104 s; truck 26 looked the
+// Truck-silence watchdog. Sync 4 sometimes stops talking while the USB link stays "configured" (seen in testing: engine start, ping at 284.4 s, then NOTHING for 104 s; another run looked the
 // same). Nothing ends such a session by itself, so the Pi would sit there forever. A live truck pings about once a second, so a long silence means the session is dead: end it
 // and let Device re-attach the USB gadget (a software unplug/replug) so Sync 4 starts over.
 static void dumpQuietForensics(int64_t silent_ms);
@@ -120,7 +120,7 @@ void MdSession::checkSilence() {
     const int64_t now = msNow();
     const bool heard = last_rx_ms_ > 0;
     int limit_s = heard ? config_.truck_silence_s : config_.truck_silence_start_s;
-    // Early in a session (the truck 33 boot race: Sync 4 took the device, answered the handshake for ~2 s and then went quiet) a much shorter silence is already conclusive,
+    // Early in a session (a boot race seen in testing: Sync 4 took the device, answered the handshake for ~2 s and then went quiet) a much shorter silence is already conclusive,
     // and every second saved is a second sooner that the vehicle can be given a fresh enumeration.
     if (config_.truck_silence_s <= 0) return;      // watchdog disabled by config: ALL limits off, including the early one
     if (heard && config_.truck_silence_early_s > 0 && now - session_start_ms_ < (int64_t)config_.truck_silence_early_window_s * 1000 && (limit_s <= 0 || config_.truck_silence_early_s < limit_s)) limit_s = config_.truck_silence_early_s;
@@ -361,7 +361,7 @@ void MdSession::onControlMessage(uint16_t id, const uint8_t* p, size_t n) {
                 }
                 LOG("  input source service (text): " << ch.input_source_service().ShortDebugString());
                 // BindingRequest = the keycodes WE (as the phone) want from the head unit: field 1, packed varints (like a real phone's). The first version re-emitted the
-                // vehicle's own list assuming unpacked varints, got an empty request, and so the vehicle never sent a single steering-wheel key (truck 36).
+                // vehicle's own list assuming unpacked varints, got an empty request, and so the vehicle never sent a single steering-wheel key (seen in testing).
                 std::string b, packed; std::string wanted;
                 static const int kPhoneKeys[] = {3, 4, 19, 20, 21, 22, 23, 84, 85, 86, 87, 88, 126, 127};          // what HuSession tells the real phone it accepts
                 const auto& isv = ch.input_source_service();
@@ -380,7 +380,7 @@ void MdSession::onControlMessage(uint16_t id, const uint8_t* p, size_t n) {
         if (config_.relay_audio) for (int i = 0; i < sdr.channels_size(); ++i) {     // PCM media/guidance sinks + the microphone source, exactly as a phone would open them
             const auto& ch = sdr.channels(i);
             // Sync 4's VIDEO sink has no available_type/audio_type at all and proto2 defaults make it look like a PCM GUIDANCE sink: it stole the guidance slot (channel 1) and the real
-            // guidance channel 6 was never opened, so navigation voice never played (truck 37). Only a sink that really declares PCM, an audio type and audio configs counts.
+            // guidance channel 6 was never opened, so navigation voice never played (seen in testing). Only a sink that really declares PCM, an audio type and audio configs counts.
             if (ch.has_media_sink_service() && ch.media_sink_service().has_available_type() && ch.media_sink_service().has_audio_type() && ch.media_sink_service().audio_configs_size() > 0 && ch.media_sink_service().video_configs_size() == 0
                 && ch.media_sink_service().available_type() == aap_protobuf::service::media::shared::message::MEDIA_CODEC_AUDIO_PCM) {
                 const int t = (int)ch.media_sink_service().audio_type(); int idx = -1;

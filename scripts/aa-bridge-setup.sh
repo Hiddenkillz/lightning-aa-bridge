@@ -136,7 +136,7 @@ if ! hostapd -t -f /var/log/aa-bridge-hostapd.log /tmp/aa-bridge-hostapd.conf -B
   step hostapd -t -f /var/log/aa-bridge-hostapd.log /tmp/aa-bridge-hostapd-base.conf -B -P /tmp/hostapd.pid
 fi
 step dnsmasq -C /tmp/aa-bridge-dnsmasq.conf --pid-file=/tmp/dnsmasq.pid --log-dhcp --log-facility=/var/log/aa-bridge-dnsmasq.log
-# Wi-Fi power save makes the AP answer late (truck 33 dmesg: "power save enabled"); a car-bound AP has no battery to save. Applied AFTER hostapd is up: switching the
+# Wi-Fi power save makes the AP answer late (seen in testing, dmesg: "power save enabled"); a car-bound AP has no battery to save. Applied AFTER hostapd is up: switching the
 # interface into AP mode can reset it. Done twice (now and again after a short pause) because the driver may re-enable it when the first station associates.
 step iw dev "${IFACE}" set power_save off
 ( sleep 20; iw dev "${IFACE}" set power_save off >/dev/null 2>&1; iw dev "${IFACE}" get power_save 2>&1 | sed 's/^/[setup] /' ) &

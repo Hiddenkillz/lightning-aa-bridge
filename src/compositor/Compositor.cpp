@@ -293,7 +293,7 @@ public:
         gst_buffer_unmap(buf, &map);
 
         // The phone's timestamps are on ITS clock (arbitrary, huge): never use them. The live appsrc (do-timestamp=true) stamps each
-        // buffer with the pipeline running time on arrival, which is what the compositor needs. (truck test 12: phone frames with absolute
+        // buffer with the pipeline running time on arrival, which is what the compositor needs. (seen in testing: phone frames with absolute
         // phone timestamps stalled the pipeline, "Internal data stream error", output stayed black.)
         (void)pts_us;
         GST_BUFFER_PTS(buf) = GST_CLOCK_TIME_NONE;
@@ -558,7 +558,7 @@ private:
                ",width=" + std::to_string(config_.video_width) + ",height=" + std::to_string(config_.video_height) +
                " ! videocrop name=phone_crop "
                // Newest-frame-wins buffer in front of the compositor: the aggregator takes ONE phone frame per output tick (30/s) and never skips, so
-               // a burst from the phone (connect, fast drag) backed up the whole decode chain and the picture ran 4-8 s behind (truck test 25: decoder
+               // a burst from the phone (connect, fast drag) backed up the whole decode chain and the picture ran 4-8 s behind (seen in testing: decoder
                // thread idle, 473 KB queued, lag drained over a minute). Decode now runs at full speed; stale decoded frames are dropped here.
                + std::string((getenv("AA_NO_PHONEQ") || !config_.phone_queue) ? "! queue name=phone_q ! mix.sink_1 " : "! queue max-size-buffers=1 max-size-bytes=0 max-size-time=200000000 leaky=downstream name=phone_q ! mix.sink_1 ");
     }
@@ -845,11 +845,11 @@ private:
               auto t1 = std::chrono::steady_clock::now(); double sec = std::chrono::duration<double>(t1 - t0).count(); t0 = t1;
               std::string la; { std::ifstream f("/proc/loadavg"); std::getline(f, la); }
               // mixer lag = how far the output timeline is behind real time. Healthy: tens of ms. If the mixer cannot sustain the target fps this grows
-              // without bound (truck test 27: minutes; every touch then showed up that much later), so it is logged next to the fps.
+              // without bound (seen in testing: minutes; every touch then showed up that much later), so it is logged next to the fps.
               long long lag_ms = -1; if (GST_BUFFER_PTS_IS_VALID(buf) && GST_IS_ELEMENT(self->pipeline_)) { GstClockTime rt = gst_element_get_current_running_time(self->pipeline_); if (GST_CLOCK_TIME_IS_VALID(rt)) { lag_ms = (long long)((int64_t)rt - (int64_t)GST_BUFFER_PTS(buf)) / 1000000; if (lag_ms < -1800000000LL) lag_ms += 3600000000LL; } }   // x264enc stamps its output with a +1000 h offset; the value includes the encoder latency
               std::cout << "[Compositor] encoded frames out: " << n << " (last " << map.size << " bytes) "
                         << (n == 1 ? 0.0 : 150.0 / sec) << " fps, loadavg " << la.substr(0, 14) << ", mixer lag " << lag_ms << " ms" << (self->idle_skip_ ? ", idle-skipped " + std::to_string(self->idle_skipped_.load()) : std::string()) << std::endl;
-              // A timeline that has fallen far behind real time does not heal by itself (truck 27/32): restart the service, which also re-enumerates USB.
+              // A timeline that has fallen far behind real time does not heal by itself (seen in testing): restart the service, which also re-enumerates USB.
               static LagGuard guard(getenv("AA_NO_LAGGUARD") ? 0 : self->config_.lag_guard_ms, (int64_t)self->config_.lag_guard_hold_s * 1000);   // tests under emulation legitimately lag: they set AA_NO_LAGGUARD
               const int64_t nowms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
               self->last_lag_ms_ = lag_ms;

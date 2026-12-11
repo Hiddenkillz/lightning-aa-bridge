@@ -67,7 +67,7 @@ public:
     // Navigation relay (see NavRelay.h): raw messages from the phone's navigation channel, the channel-open event, and nav-focus requests (control channel)
     std::function<void(uint16_t id, const std::string& body)> onNavMessage;
     std::function<void()> onNavOpen;
-    void requestUiConfig(int l, int r, int t, int b) { std::lock_guard<std::mutex> g(ui_m_); if (!video_started_) { pending_ui_[0] = l; pending_ui_[1] = r; pending_ui_[2] = t; pending_ui_[3] = b; has_pending_ui_ = true; return; } sendUiConfig(l, r, t, b); }   // before the video channel runs the SSL session may not be ready: truck 34 crashed in SSL_write
+    void requestUiConfig(int l, int r, int t, int b) { std::lock_guard<std::mutex> g(ui_m_); if (!video_started_) { pending_ui_[0] = l; pending_ui_[1] = r; pending_ui_[2] = t; pending_ui_[3] = b; has_pending_ui_ = true; return; } sendUiConfig(l, r, t, b); }   // before the video channel runs the SSL session may not be ready (a crash in SSL_write was seen in testing)
     void flushPendingUiConfig() { std::lock_guard<std::mutex> g(ui_m_); if (has_pending_ui_) { has_pending_ui_ = false; sendUiConfig(pending_ui_[0], pending_ui_[1], pending_ui_[2], pending_ui_[3]); } }   // HU -> phone: new UI margins (Split layout)
     std::function<void()> onUiConfigReply;                                          // the phone answered an UpdateUiConfigRequest
     std::function<void(const std::string& body)> onNavFocus;
