@@ -18,20 +18,16 @@ CONF=/etc/aa-bridge/update.conf
 URL=$(sed -n 's/^url=//p' "$CONF")
 [ -n "$URL" ] || { status "idle $(now)"; exit 0; }
 
-# Versions are build tags buildroot-YYYYMMDD with an optional lower-case suffix (buildroot-20250102d). Only a version that sorts STRICTLY after the
-# running build (and after a staged one, if any) is fetched: an older signed bundle offered by the server (or by someone in the middle of a plain-HTTP
-# link) is never staged. Order: date, then suffix length, then suffix ("" < a < z < aa). Anything else is not ordered and never staged.
-# Deliberate rollbacks are not affected: they go through the A/B slots (a trial boot that is not committed falls back by itself; aab-update and
-# the Debug page's "Restart into" do no version check).
-ver_ok() { printf '%s\n' "$1" | grep -Eqx 'buildroot-[0-9]{8}[a-z]{0,4}'; }
-ver_gt() {   # $1 > $2 (both ver_ok)
-    a=${1#buildroot-}; b=${2#buildroot-}
-    da=$(printf '%s' "$a" | cut -c1-8); db=$(printf '%s' "$b" | cut -c1-8); sa=$(printf '%s' "$a" | cut -c9-); sb=$(printf '%s' "$b" | cut -c9-)
-    [ "$da" != "$db" ] && { [ "$da" -gt "$db" ]; return; }
-    [ "${#sa}" -ne "${#sb}" ] && { [ "${#sa}" -gt "${#sb}" ]; return; }
-    [ "$sa" != "$sb" ] && [ "$(printf '%s\n%s\n' "$sa" "$sb" | LC_ALL=C sort | tail -n1)" = "$sa" ]
-}
-clean() { printf '%s' "$1" | head -c 200 | tr -cd 'A-Za-z0-9._-' | head -c 64; }   # an untrusted string, safe for logs / the status file
+# Only a version that sorts STRICTLY after the running build (and after a staged one, if any) is staged: an older signed bundle offered by the
+# server (or by someone in the middle of a plain-HTTP link) is never staged. The .version file is only a hint (is there anything new, which name
+# to show while downloading). What counts is the version inside the bundle's SIGNED sw-description (aab-update-lib.sh: swu_signed_version, the
+# same RSA/SHA-256 check swupdate makes, with the same public key): it must equal the advertised version, and aab-update checks it again,
+# with the ordering, before swupdate writes anything. A bundle whose signed version differs is discarded and that advertised version is not
+# downloaded again for a day. Ordering rules: aab-update-lib.sh (ver_gt). Deliberate rollbacks are not affected: they go through the A/B slots
+# (a trial boot that is not committed falls back by itself; the Debug page's "Restart into" and a hand-run "aab-update file.swu" do no ordering).
+. /usr/local/lib/aab-update-lib.sh
+PUB=/etc/swupdate/public.pem
+DIR=/var/lib/aa-bridge; SWU=$DIR/update.swu; REJ=$DIR/update.rejected
 
 status "checking"
 CUR=$(cat /etc/aa-bridge-build)
@@ -45,13 +41,17 @@ if ! ver_gt "$REMOTE" "$CUR"; then echo "aab-update-fetch: the server offers $RE
 if [ -n "$STAGED" ] && ver_ok "$STAGED" && ! ver_gt "$REMOTE" "$STAGED"; then
     echo "aab-update-fetch: the server offers $REMOTE, not newer than the staged $STAGED: skipped"; status "staged $STAGED"; exit 0
 fi
+# a bundle advertised as $REMOTE turned out to be signed as something else: not fetched again for a day (until the server offers another version)
+if [ "$(cat "$REJ" 2>/dev/null)" = "$REMOTE" ] && [ $(( $(now) - $(stat -c %Y "$REJ" 2>/dev/null || echo 0) )) -lt 86400 ]; then
+    echo "aab-update-fetch: $REMOTE was refused earlier today (signed version mismatch): skipped"; status "failed version mismatch"; exit 0
+fi
 
 # one fetch at a time
 exec 9>/run/aab-update-fetch.lock
 if ! flock -n 9; then status "idle $(now)"; exit 0; fi
 
 # the bundle is ~270 MB: it goes on the data partition (/var/lib/aa-bridge = /data/lib), never on the 64 MB /run tmpfs
-DIR=/var/lib/aa-bridge; SWU=$DIR/update.swu; mkdir -p "$DIR"
+mkdir -p "$DIR"
 # a partial/complete file from an earlier run is kept only if it is the same version
 if [ -f "$SWU" ] && [ "$(cat "$SWU.version" 2>/dev/null)" != "$REMOTE" ]; then echo "aab-update-fetch: discarding a download of another version"; rm -f "$SWU" "$SWU.version"; fi
 echo "$REMOTE" > "$SWU.version"
@@ -90,13 +90,22 @@ if [ "$TOTAL" -eq 0 ] || [ "$HAVE" -lt "$TOTAL" ]; then
     fi
 fi
 
-status "installing $REMOTE"
-if /usr/local/sbin/aab-update "$SWU" "$REMOTE"; then
-    rm -f "$SWU" "$SWU.version"; sync
-    status "staged $REMOTE"
-    exit 0
+# the version that counts is the signed one: it must be the one the server advertised (and so newer, checked above)
+reject() { echo "$REMOTE" > "$REJ"; rm -f "$SWU" "$SWU.version" "$SWU.failed"; sync; status "failed version mismatch"; exit 1; }
+if SIGNED=$(swu_signed_version "$SWU" "$PUB" 2>&1); then
+    if [ "$SIGNED" != "$REMOTE" ]; then
+        echo "aab-update-fetch: REFUSED: the server advertised $REMOTE but the signed bundle is $(clean "$SIGNED"): discarded"; reject
+    fi
+    status "installing $REMOTE"
+    rc=0; /usr/local/sbin/aab-update "$SWU" "$REMOTE" || rc=$?   # checks the signed version and the ordering again before writing
+    if [ "$rc" -eq 0 ]; then
+        rm -f "$SWU" "$SWU.version" "$SWU.failed" "$REJ"; sync
+        status "staged $REMOTE"
+        exit 0
+    fi
+else
+    echo "aab-update-fetch: the bundle's signature does not verify: $(printf '%s' "$SIGNED" | tail -n1 | cut -c1-120)"; rc=3
 fi
-rc=$?
 echo "aab-update-fetch: stage failed (bundle kept for one retry)"
 if [ -f "$SWU.failed" ]; then rm -f "$SWU" "$SWU.version" "$SWU.failed"; else touch "$SWU.failed"; fi   # a second failure discards it (corrupt download)
 sync

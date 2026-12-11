@@ -1,19 +1,39 @@
 #!/bin/sh
 # Install an update bundle into the INACTIVE slot and STAGE it. Nothing restarts: the owner presses "Restart into <version>" on the bridge's
 # Debug page (aab-update-apply). If the new system then does not commit itself (aab-update-commit.service, after the bridge has run healthily)
-# the boot after that is the old slot again. Usage: aab-update <file.swu>
+# the boot after that is the old slot again.
+#   aab-update <file.swu> <advertised-version>   the fetcher: refused unless the bundle's SIGNED version equals the advertised one and sorts
+#                                                strictly after the running build and after a staged one (no downgrades)
+#   aab-update <file.swu>                        by hand (a deliberate install, e.g. going back to an older build): no ordering check
+# Either way the version that is recorded (and offered as "Restart into <version>") comes from the bundle's signed sw-description, verified
+# with the image's public key before swupdate runs (see aab-update-lib.sh), never from an unsigned file. Exit 3 = refused, nothing written.
 set -e
+. /usr/local/lib/aab-update-lib.sh
+PUB=/etc/swupdate/public.pem
 SWU=${1:?file.swu}
+ADV=${2:-}
 CUR=$(cat /run/aab-slot 2>/dev/null || echo a)
 if [ "$CUR" = a ]; then OTHER=b; OTHERP=3; CURP=2; else OTHER=a; OTHERP=2; CURP=3; fi
-VER=${2:-}   # version: given by the fetcher (the server's version file); else read from the bundle's sw-description
-[ -n "$VER" ] || VER=$(cpio -i --to-stdout sw-description < "$SWU" 2>/dev/null | sed -n 's/.*version *= *"\([^"]*\)".*/\1/p' | head -1)
-echo "aab-update: running slot $CUR, installing $(basename "$SWU") (${VER:-unknown version}) into slot $OTHER"
-swupdate -i "$SWU" -e "stable,slot-$OTHER" -k /etc/swupdate/public.pem -f /etc/swupdate/swupdate.cfg
+refuse() { echo "aab-update: REFUSED $(basename "$SWU"): $*"; exit 3; }
+if ! VER=$(swu_signed_version "$SWU" "$PUB" 2>&1); then refuse "$(printf '%s' "$VER" | tail -n1)"; fi
+[ -n "$VER" ] && [ "$(clean "$VER")" = "$VER" ] || refuse "the signed version '$(clean "$VER")' has characters a build tag never has"
+if [ -n "$ADV" ]; then
+    [ "$VER" = "$ADV" ] || refuse "the server advertised $(clean "$ADV") but the signed bundle is $VER"
+    ver_ok "$VER" || refuse "the signed version $VER is not a buildroot-YYYYMMDD tag"
+    RUN=$(cat /etc/aa-bridge-build 2>/dev/null || true)
+    ver_ok "$RUN" || refuse "the running build tag '$(clean "$RUN")' cannot be ordered (no downgrade check possible)"
+    ver_gt "$VER" "$RUN" || refuse "the signed bundle $VER is not newer than the running $RUN (no downgrades)"
+    STAGED=$(cat /etc/aa-bridge/update-staged 2>/dev/null || true)
+    if [ -n "$STAGED" ] && ver_ok "$STAGED" && ! ver_gt "$VER" "$STAGED"; then refuse "the signed bundle $VER is not newer than the staged $STAGED"; fi
+else
+    echo "aab-update: manual install of the signed $VER (no version ordering check)"
+fi
+echo "aab-update: running slot $CUR, installing $(basename "$SWU") (signed version $VER) into slot $OTHER"
+swupdate -i "$SWU" -e "stable,slot-$OTHER" -k "$PUB" -f /etc/swupdate/swupdate.cfg
 # autoboot.txt: the current slot stays the default; [tryboot] points at the new one (only used when apply asks for a tryboot)
 mkdir -p /run/autoboot && mount /dev/mmcblk0p1 /run/autoboot
 # written next to the old file, synced, then renamed: a power cut leaves either the old or the new autoboot.txt, never a half one (no autoboot.txt = no boot)
 printf '[all]\ntryboot_a_b=1\nboot_partition=%s\n[tryboot]\nboot_partition=%s\n' "$CURP" "$OTHERP" > /run/autoboot/autoboot.new
 sync; mv -f /run/autoboot/autoboot.new /run/autoboot/autoboot.txt; sync; umount /run/autoboot
-echo "${VER:-staged}" > /etc/aa-bridge/update-staged.tmp && sync && mv -f /etc/aa-bridge/update-staged.tmp /etc/aa-bridge/update-staged && sync
-echo "aab-update: staged ${VER:-update} in slot $OTHER; waiting for the Debug-page button"
+echo "$VER" > /etc/aa-bridge/update-staged.tmp && sync && mv -f /etc/aa-bridge/update-staged.tmp /etc/aa-bridge/update-staged && sync
+echo "aab-update: staged $VER in slot $OTHER; waiting for the Debug-page button"

@@ -14,6 +14,8 @@ VER=$(cat "${TARGET_DIR}/etc/aa-bridge-build")
 SWU="${BINARIES_DIR}/swu"; rm -rf "$SWU"; mkdir -p "$SWU"
 cp "${BINARIES_DIR}/rootfs.squashfs" "$SWU/rootfs.squashfs"
 cp "${BINARIES_DIR}/boot-a.vfat" "$SWU/boot-a.vfat"; cp "${BINARIES_DIR}/boot-b.vfat" "$SWU/boot-b.vfat"
+# the build tag goes into sw-description, the signed part of the bundle: devices trust THIS version (aab-update), not aa-bridge-latest.version
+# (sw-description and sw-description.sig must stay the first two cpio entries: aab-update-lib.sh reads them from there, like swupdate)
 sed -e "s/@VERSION@/${VER}/" -e "s/@SHA_ROOT@/$(sha256sum "$SWU/rootfs.squashfs" | cut -d' ' -f1)/" \
     -e "s/@SHA_BOOTA@/$(sha256sum "$SWU/boot-a.vfat" | cut -d' ' -f1)/" -e "s/@SHA_BOOTB@/$(sha256sum "$SWU/boot-b.vfat" | cut -d' ' -f1)/" \
     "${BOARD_DIR}/sw-description.in" > "$SWU/sw-description"
