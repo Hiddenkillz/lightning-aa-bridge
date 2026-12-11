@@ -14,6 +14,9 @@ ExecStartPost=-/bin/sh -c '/usr/local/bin/aa-bridge-setup.sh &'
 ExecStartPost=-/bin/sh -c "/usr/local/bin/aa-bridge-snapshot.sh &"
 ExecStartPost=-/bin/sh -c "/usr/local/bin/aa-bridge-health.sh &"
 ExecStartPost=-/bin/sh -c "/usr/local/bin/aa-bridge-apwatch.sh &"
+# Optional local hook: a builder's own rootfs overlay may install /usr/local/bin/aa-bridge-local.sh (not part of this tree) to start their own
+# extras next to the bridge. It runs in the background, its output goes to the service log, and its failure never affects the bridge.
+ExecStartPost=-/bin/sh -c "[ -x /usr/local/bin/aa-bridge-local.sh ] && /usr/local/bin/aa-bridge-local.sh &"
 Restart=always
 # Process watchdog: the binary pings only while the video pipeline still produces frames (HangWatchdog); a wedged process is killed and restarted.
 WatchdogSec=90

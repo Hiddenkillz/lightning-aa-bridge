@@ -2,6 +2,8 @@
 # Assemble sdcard.img (A/B layout) and the signed update bundle aa-bridge.swu.
 set -e
 BOARD_DIR="$(dirname "$0")"
+# optional per-builder settings kept out of git (e.g. AAB_SWU_PUB / AAB_SWU_KEY): buildroot/local.env, a shell fragment; the environment wins
+LOCAL_ENV="$(dirname "$0")/../../local.env"; [ -f "$LOCAL_ENV" ] && . "$LOCAL_ENV"
 GENIMAGE_TMP="${BUILD_DIR}/genimage.tmp"
 cp -f "${BOARD_DIR}/autoboot.txt" "${BOARD_DIR}/cmdline-a.txt" "${BOARD_DIR}/cmdline-b.txt" "${BINARIES_DIR}/"
 cp -f "${BOARD_DIR}/config.txt" "${BINARIES_DIR}/rpi-firmware/config.txt"

@@ -2,9 +2,11 @@
 # Target rootfs fixups before it is packed.
 set -e
 T="${TARGET_DIR}"
+# optional per-builder settings kept out of git (e.g. AAB_SWU_PUB / AAB_SWU_KEY): buildroot/local.env, a shell fragment; the environment wins
+LOCAL_ENV="$(dirname "$0")/../../local.env"; [ -f "$LOCAL_ENV" ] && . "$LOCAL_ENV"
 # squashfs root: these are overlay/bind points provided by /usr/sbin/aab-init
 mkdir -p "$T/data" "$T/etc/aa-bridge" "$T/var/log" "$T/var/lib/bluetooth" "$T/var/lib/aa-bridge" "$T/run/aa-bridge"
-# swupdate verification key (public half of your signing key: set AAB_SWU_PUB), installed when present on the build host
+# swupdate verification key (public half of your signing key: set AAB_SWU_PUB, or put it in buildroot/local.env), installed when present on the build host
 PUB="${AAB_SWU_PUB:-}"
 if [ -f "$PUB" ]; then install -D -m 0644 "$PUB" "$T/etc/swupdate/public.pem"
 else
