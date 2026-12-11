@@ -308,8 +308,9 @@ private:
                 if (self && dev.rfind(self->ad_ + "/", 0) == 0 && !self->pairingAllowed() && !self->isOurCar(dev)) {
                     const bool pairing = m == "RequestPinCode" || m == "RequestPasskey" || m == "RequestConfirmation" || m == "RequestAuthorization";
                     if (pairing || (m == "AuthorizeService" && !devFlagOn(conn, dev, "Paired"))) {
-                        LOG("pairing agent: REJECTED " << m << " from " << dev << " on the phone radio: pairing is closed (" << self->bonded_phones_.load()
-                            << " phone(s) paired). To pair a phone: Settings > Connections > Pair a phone (opens it for " << mss(self->pair_window_s_ * 1000) << "), or Reset Bluetooth");
+                        const int bp = self->bonded_phones_.load();
+                        LOG("pairing agent: REJECTED " << m << " from " << dev << " on the phone radio: pairing is closed (" << (bp < 0 ? std::string("paired phones not counted yet") : std::to_string(bp) + " phone(s) paired")
+                            << "). To pair a phone: Settings > Connections > Pair a phone (opens it for " << mss(self->pair_window_s_ * 1000) << "), or Reset Bluetooth");
                         g_variant_unref(a0); g_dbus_method_invocation_return_dbus_error(inv, "org.bluez.Error.Rejected", "pairing closed"); return;
                     }
                 }
@@ -370,12 +371,15 @@ private:
     int pair_window_s_ = BtBootstrap::kPairWindowS;  // window length (test hook AA_BT_PAIR_WINDOW_S)
     std::mutex vis_m_; int vis_applied_ = -1;        // visibility last applied: 1 open, 0 closed, -1 not yet (under vis_m_)
     std::atomic<int> disc_heals_{0};
+    std::atomic<int> unknown_count_{0};              // ticks on which the bonded-phone count was unknown (log rate limit)
     std::mutex car_m_; std::string car_addr_;        // the vehicle we pair with ourselves (bt_pair_initiate): never blocked by the phone-radio policy
 public:
-    std::atomic<int> bonded_phones_{-1};             // phones bonded to the phone radio as last counted (-1 = not known yet: counts as none)
+    std::atomic<int> bonded_phones_{-1};             // phones bonded to the phone radio as last counted (-1 = not known yet: pairing stays closed)
     bool windowOpen() const { return steadyMs() < pair_until_ms_.load(); }
     int windowLeftMs() const { const int64_t l = pair_until_ms_.load() - steadyMs(); return l > 0 ? (int)l : 0; }
-    bool pairingAllowed() const { return bonded_phones_.load() <= 0 || windowOpen(); }
+    // Open only on a POSITIVE count of zero (first setup) or inside a window: while BlueZ has not answered the count yet (-1) pairing is not
+    // opened; the next nudge tick counts again (a first boot with no phone opens then, one tick later).
+    bool pairingAllowed() const { return bonded_phones_.load() == 0 || windowOpen(); }
     bool isOurCar(const std::string& dev) { std::lock_guard<std::mutex> g(car_m_); return !car_addr_.empty() && addrOfPath(dev) == car_addr_; }
     static std::string mss(int ms) { const int t = (ms + 999) / 1000; char b[16]; snprintf(b, sizeof b, "%d:%02d", t / 60, t % 60); return b; }
     void openPairingWindow(const std::string& why) {
@@ -426,6 +430,12 @@ public:
     void applyVisibility(bool force = false) {
         const int n = countBondedPhones();
         if (n >= 0) bonded_phones_ = n;                            // BlueZ did not answer: keep the last count
+        else if (bonded_phones_.load() < 0 && !windowOpen()) {    // ... and there is none yet: leave the radio as it is (do not open it), retry next tick
+            const int u = ++unknown_count_;
+            if (u <= 5 || u % 100 == 0) LOG("phone radio " << ad_ << ": BlueZ did not answer the paired-phone count; pairing NOT opened, visibility left as it is, "
+                                            "retrying in " << nudge_s_ << " s (" << u << "x)");
+            return;
+        }
         const bool open = pairingAllowed();
         std::lock_guard<std::mutex> g(vis_m_);
         bool disc = open, pair = open, pow = true;
@@ -448,7 +458,7 @@ public:
             const int bp = bonded_phones_.load();
             if (!open) { LOG("phone radio " << ad_ << ": HIDDEN and not pairable (" << bp << " phone(s) paired; they still connect). Settings > Connections > Pair a phone opens it for "
                              << mss(pair_window_s_ * 1000)); assertConnectable(); }
-            else if (bp <= 0) LOG("phone radio " << ad_ << ": VISIBLE and pairable (no phone paired yet)");
+            else if (bp == 0) LOG("phone radio " << ad_ << ": VISIBLE and pairable (no phone paired yet)");
             else LOG("phone radio " << ad_ << ": VISIBLE and pairable: pairing window, " << mss(windowLeftMs()) << " left (" << bp << " phone(s) paired)");
             return;
         }
@@ -774,7 +784,7 @@ public:
     BtSnapshot buildSnapshot() {
         BtSnapshot s; const std::string dg = dongle();
         s.phone_radio = cfg_.bt_name; s.vehicle_radio = dg.empty() ? std::string() : cfg_.bt_call_name; s.vehicle_paired = dg.empty() ? -1 : 0;
-        { const int bp = bonded_phones_.load(); s.pairing = bp <= 0 ? 2 : windowOpen() ? 1 : 0; s.pairing_left_ms = s.pairing == 1 ? windowLeftMs() : 0; }
+        { const int bp = bonded_phones_.load(); s.pairing = bp == 0 ? 2 : windowOpen() ? 1 : bp > 0 ? 0 : -1; s.pairing_left_ms = s.pairing == 1 ? windowLeftMs() : 0; }
         GVariant* r = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", nullptr); if (!r) return s;
         std::vector<std::string> resolved;
         GVariant* objs = g_variant_get_child_value(r, 0); GVariantIter it; g_variant_iter_init(&it, objs); const gchar* path; GVariant* ifaces;

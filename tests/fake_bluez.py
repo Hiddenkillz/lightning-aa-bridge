@@ -9,6 +9,7 @@
   --untrusted            the bonded phone is not Trusted (until the client sets it)
   --stranger-at SECS     an UNBONDED device opens the AA Wireless profile (must not get the Wi-Fi details)
   --agent-at SECS        an unbonded device asks to pair: the fake calls the client's agent RequestConfirmation (accepted or Rejected is logged)
+  --gmo-fail-until SECS  GetManagedObjects fails (BlueZ busy / not answering) until this time: the paired-phone count is unknown
   --flip-disc-at SECS    something else (BlueZ, a power cycle) sets the adapter Discoverable+Pairable behind the client's back
 Adapter property writes are logged ("adapter Set Discoverable=1"), so the shell test can follow the pairing policy.
 Everything the client does is timestamped on stdout so the shell test can assert on it.
@@ -23,6 +24,7 @@ ap.add_argument('--phone-at', type=float, default=-1); ap.add_argument('--device
 ap.add_argument('--run-secs', type=float, default=60)
 ap.add_argument('--no-device', action='store_true'); ap.add_argument('--untrusted', action='store_true')
 ap.add_argument('--stranger-at', type=float, default=-1); ap.add_argument('--agent-at', type=float, default=None, action='append'); ap.add_argument('--flip-disc-at', type=float, default=-1)
+ap.add_argument('--gmo-fail-until', type=float, default=-1)
 A = ap.parse_args()
 T0 = time.time()
 def say(msg): print('[fake t=%6.2f] %s' % (time.time() - T0, msg), flush=True)
@@ -45,6 +47,7 @@ def stranger_props(): return {'Address': 'DE:AD:BE:EF:00:01', 'Alias': 'Stranger
 class Root(dbus.service.Object):
     @dbus.service.method('org.freedesktop.DBus.ObjectManager', out_signature='a{oa{sa{sv}}}')
     def GetManagedObjects(self):
+        if time.time() - T0 < A.gmo_fail_until: say('GetManagedObjects: FAILING (not answering)'); raise dbus.exceptions.DBusException('busy', name='org.bluez.Error.Failed')
         o = {dbus.ObjectPath('/org/bluez/hci0'): {'org.bluez.Adapter1': adapter_props()}}
         if state['paired']: o[dbus.ObjectPath(DEV)] = {'org.bluez.Device1': device_props()}
         if A.stranger_at >= 0 or A.agent_at: o[dbus.ObjectPath(STRANGER)] = {'org.bluez.Device1': stranger_props()}

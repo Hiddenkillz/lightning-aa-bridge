@@ -17,7 +17,8 @@ struct BtSnapshot {
     std::string vehicle_name;
     bool vehicle_connected = false;
     // Phone radio visibility (BtBootstrap's pairing policy): 0 hidden and not pairable (phones are paired; they still connect), 1 a pairing window is open
-    // (pairing_left_ms left, as of when the snapshot was built), 2 visible because no phone is paired yet.
+    // (pairing_left_ms left, as of when the snapshot was built), 2 visible because no phone is paired yet, -1 not known yet (BlueZ has not answered the
+    // paired-phone count; pairing is not opened until it does).
     int pairing = 2;
     int pairing_left_ms = 0;
     bool operator==(const BtSnapshot& o) const {

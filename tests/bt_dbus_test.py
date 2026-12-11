@@ -15,6 +15,8 @@ Pairing policy of the phone radio (see BtBootstrap.h):
   forget     forgetting the only phone opens the window, and the radio stays visible
   untrusted  a bonded phone that is not Trusted yet (first pairing) is marked Trusted and gets the Wi-Fi details
   heal       something makes the hidden radio discoverable behind our back: it is hidden again, never re-opened
+  unknown    no phone bonded, but BlueZ does not answer the paired-phone count at first: pairing is NOT opened (radio left as it is, a pairing
+             request is rejected) until a later tick counts zero phones; then visible + pairable and pairing accepted
 """
 import os, re, subprocess, sys, time, tempfile, signal
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,6 +40,7 @@ def run(scn, binpath, sysroot):
         'reset':    dict(fake=['--connect-profile', 'unavailable'], secs=12, env={'AA_BT_NUDGE_S': '1', 'AA_TEST_RESET_AT': '3', 'AA_BT_PAIR_WINDOW_S': '4'}),
         'forget':   dict(fake=['--connect-profile', 'unavailable'], secs=12, env={'AA_BT_NUDGE_S': '1', 'AA_TEST_FORGET_AT': '3', 'AA_BT_PAIR_WINDOW_S': '4'}),
         'untrusted': dict(fake=['--untrusted', '--connect-profile', 'unavailable', '--phone-at', '5'], secs=11, env={'AA_BT_NUDGE_S': '30'}),
+        'unknown':  dict(fake=['--no-device', '--gmo-fail-until', '5', '--agent-at', '3.5', '--agent-at', '8.5'], secs=10, env={'AA_BT_NUDGE_S': '1'}),
         'heal':     dict(fake=['--connect-profile', 'unavailable', '--flip-disc-at', '5'], secs=10, env={'AA_BT_NUDGE_S': '1'}),
     }[scn]
     d = tempfile.mkdtemp(prefix='btt-')
@@ -63,7 +66,7 @@ def check(name, cond, detail=''):
 
 def main():
     which, binpath, sysroot = sys.argv[1], sys.argv[2], sys.argv[3]
-    scns = ['hang', 'normal', 'bounce', 'release', 'norelease', 'hfp', 'hfpfallback', 'hfkeeper', 'hsp', 'closed', 'firstpair', 'window', 'reset', 'forget', 'untrusted', 'heal'] if which == 'all' else [which]
+    scns = ['hang', 'normal', 'bounce', 'release', 'norelease', 'hfp', 'hfpfallback', 'hfkeeper', 'hsp', 'closed', 'firstpair', 'window', 'reset', 'forget', 'untrusted', 'heal', 'unknown'] if which == 'all' else [which]
     bad = 0
     for s in scns:
         print('== scenario', s)
@@ -124,6 +127,13 @@ def main():
         if s == 'untrusted':
             ok &= check('bonded, not yet Trusted phone is marked Trusted before the hand-off', 'marking it Trusted before the Wi-Fi hand-off' in bt and 'device Set Trusted=1' in fake)
             ok &= check('and completes the hand-off', 'wireless bootstrap COMPLETE' in bt and 'phone finished the handshake' in fake)
+        if s == 'unknown':
+            sets = [(float(t), p, v) for t, p, v in re.findall(r'\[fake t=\s*([\d.]+)\] adapter Set (Discoverable|Pairable)=(\d)', fake)]
+            ok &= check('count unknown: the radio is left as it is (no visibility change before BlueZ answers)', sets and all(t >= 5.0 for t, _, _ in sets), str(sets))
+            ok &= check('count unknown: pairing request rejected', agent[:1] == ['REJECTED'], str(agent))
+            ok &= check('log line for the unknown count', 'did not answer the paired-phone count; pairing NOT opened' in bt)
+            ok &= check('then zero phones counted: visible + pairable, pairing accepted', disc and disc[-1] == '1' and '0' not in disc and pair and pair[-1] == '1' and agent == ['REJECTED', 'ACCEPTED'],
+                        'disc=%s pair=%s agent=%s' % (disc, pair, agent))
         if s == 'heal':
             after = fake.split("BEHIND THE CLIENT'S BACK")[-1] if "BEHIND THE CLIENT'S BACK" in fake else ''
             ok &= check('flipped visible behind our back -> hidden again', 'adapter Set Discoverable=0' in after and 'adapter Set Pairable=0' in after and 'had drifted' in bt)
