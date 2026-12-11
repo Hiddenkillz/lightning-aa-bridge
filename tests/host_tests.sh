@@ -10,6 +10,7 @@ C="g++ -std=c++17 -O1 -pthread"
 UI="src/ui/Menu.cpp src/ui/Gfx.cpp src/ui/FontData.cpp src/ui/IconData.cpp src/ui/Placeholder.cpp src/ui/PlaceholderData.cpp"
 run appass      sh -c "$C -Isrc tests/appass_test.cpp -o $O/appass && $O/appass | grep -q 'ALL PASSED'"
 run update-fetch sh -c "sh tests/update_fetch_test.sh | tee /dev/stderr | grep -q 'ALL PASSED'"
+run config-parse sh -c "sh tests/config_parse_test.sh | tee /dev/stderr | grep -q 'ALL PASSED'"
 for F in "" "-DAA_BRIDGE_DEBUG_SENSORS"; do
   tag=menu${F:+-bench}
   run "$tag-build" sh -c "$C $F -Isrc -Isrc/ui tests/menu_test.cpp $UI -o $O/$tag"

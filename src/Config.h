@@ -197,12 +197,18 @@ struct Config {
             return c;
         }
         std::string line;
+        // Same reading as scripts/aa-bridge-setup.sh conf()/conf_in() (hostapd gets the AP password from there, the phone gets it from here: they
+        // must agree): whitespace around the key and around the value is ignored (also a CR from a file edited on Windows), '#' starts a comment
+        // line, and a key given twice takes the LAST value. Whitespace inside a value is kept.
+        auto trim = [](const std::string& s) { const char* ws = " \t\r\n\v\f"; const auto b = s.find_first_not_of(ws); if (b == std::string::npos) return std::string();
+                                                return s.substr(b, s.find_last_not_of(ws) - b + 1); };
         while (std::getline(f, line)) {
+            line = trim(line);
             if (line.empty() || line[0] == '#') continue;
             auto eq = line.find('=');
             if (eq == std::string::npos) continue;
-            std::string key = line.substr(0, eq);
-            std::string val = line.substr(eq + 1);
+            std::string key = trim(line.substr(0, eq));
+            std::string val = trim(line.substr(eq + 1));
             try {                                           // one bad number must not take the bridge down at boot (every other parser in this tree is guarded)
             if (key == "ap_ssid")           c.ap_ssid = val;
             else if (key == "ap_password")  c.ap_password = val;

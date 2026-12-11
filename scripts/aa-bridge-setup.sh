@@ -16,7 +16,9 @@ echo "=== $(date) aa-bridge-setup start ==="
 # Same layering as the daemon (main.cpp): the image's defaults file first, the card's aa-bridge.conf key by key on top.
 CONF=/etc/aa-bridge/aa-bridge.conf
 DEFAULTS=/usr/share/aa-bridge/defaults.conf
-conf_in() { [ -f "$2" ] && sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$2" | head -1 | tr -d '\r'; }
+# Same reading as src/Config.h (the daemon hands the same password to the phone; tests/config_parse_test.sh keeps the two in step): whitespace
+# around the key and the value is ignored (also CRs), a key given twice takes the LAST value, whitespace inside a value is kept.
+conf_in() { [ -f "$2" ] && sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$2" | tail -n 1 | tr -d '\r' | sed 's/[[:space:]]*$//'; }
 conf() { if [ -f "$CONF" ] && grep -q "^[[:space:]]*$1[[:space:]]*=" "$CONF"; then conf_in "$1" "$CONF"; else conf_in "$1" "$DEFAULTS"; fi; }
 IFACE=${AP_IFACE:-$(conf ap_iface)}; IFACE=${IFACE:-wlan0}
 AP_CHANNEL=${AP_CHANNEL:-$(conf ap_channel)}; AP_CHANNEL=${AP_CHANNEL:-44}
