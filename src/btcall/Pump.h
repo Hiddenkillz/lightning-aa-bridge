@@ -30,7 +30,7 @@ inline const char* pumpAudio(int a, int b, std::atomic<bool>& stop, PumpStats& s
     uint8_t buf[1024];
     const bool auto_a = mtu_a < 0, auto_b = mtu_b < 0;
     if (mtu_a <= 0) mtu_a = scoMtu(a); if (mtu_b <= 0) mtu_b = scoMtu(b);
-    st.mtu_a = mtu_a; st.mtu_b = mtu_b; st.rx_a = 0; st.rx_b = 0;                   // the stats object is reused call after call: learn the sizes afresh every session (ui42a: 2nd call fell back to 64)
+    st.mtu_a = mtu_a; st.mtu_b = mtu_b; st.rx_a = 0; st.rx_b = 0;                   // the stats object is reused call after call: learn the sizes afresh every session (observed: the 2nd call fell back to 64)
     bool wait_a = auto_a, wait_b = auto_b;                                             // auto: hold bytes for a side until we have seen a packet FROM it (its size), 500 ms at most
     const auto t_start = std::chrono::steady_clock::now();
     std::vector<uint8_t> acc_to_a, acc_to_b;                                          // bytes waiting to be sent to a / to b

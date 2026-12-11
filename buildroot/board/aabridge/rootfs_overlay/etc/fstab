@@ -1,0 +1,2 @@
+# the real mounts are done by /usr/sbin/aab-init before systemd starts
+proc /proc proc defaults 0 0

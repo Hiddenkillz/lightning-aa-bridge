@@ -1,4 +1,4 @@
-// focus_reclaim: the vehicle takes video focus (native popup) and never gives it back while still forwarding touches (ui34a frozen image).
+// focus_reclaim: the vehicle takes video focus (native popup) and never gives it back while still forwarding touches (frozen image).
 //   fake vehicle (HuSession as Sync 4) -> NATIVE focus -> Pi MdSession pauses -> vehicle keeps touching -> Pi asks for focus -> vehicle answers PROJECTED -> video resumes
 #include "../src/device/MdSession.h"
 #include "../src/headunit/HuSession.h"

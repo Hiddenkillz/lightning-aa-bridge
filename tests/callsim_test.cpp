@@ -37,14 +37,14 @@ int main() {
       btcall::CallBridge cb(cfg); std::string vr; int v = handshake(cb, vr);
       CHK(waitFor(v, vr, "+CIEV: 3,1", 3000), "incoming call state after the delay");
       CHK(waitFor(v, vr, "RING", 3000), "vehicle is rung");
-      CHK(waitFor(v, vr, "+CLIP: \"2055550123\",129", 3000), "caller id reaches the vehicle");
+      CHK(waitFor(v, vr, "+CLIP: \"8005550123\",129", 3000), "caller id reaches the vehicle");
       vr.clear(); put(v, "ATA\r");
       CHK(waitFor(v, vr, "+CIEV: 2,1", 2000), "vehicle answers -> call active");
       CHK(waitFor(v, vr, "+CIEV: 3,0", 2000), "call setup cleared after the answer");
-      vr.clear(); put(v, "AT+CLCC\r"); CHK(waitFor(v, vr, "+CLCC: 1,0,0,0,0,\"2055550123\",129", 2000), "call list shows the active call");
+      vr.clear(); put(v, "AT+CLCC\r"); CHK(waitFor(v, vr, "+CLCC: 1,0,0,0,0,\"8005550123\",129", 2000), "call list shows the active call");
       vr.clear(); put(v, "AT+CHUP\r");
       CHK(waitFor(v, vr, "+CIEV: 2,0", 2000), "vehicle hangs up -> call ended");
-      vr.clear(); put(v, "ATD2055551212;\r");
+      vr.clear(); put(v, "ATD8005550112;\r");
       CHK(waitFor(v, vr, "+CIEV: 3,2", 2000), "vehicle dials -> outgoing call set up");
       CHK(waitFor(v, vr, "+CIEV: 3,3", 3000), "far end ringing");
       CHK(waitFor(v, vr, "+CIEV: 2,1", 4000), "outgoing call goes active");
@@ -73,9 +73,9 @@ int main() {
       CHK(ok, "phone handshake runs with test mode on");
       std::atomic<bool> dialed{false}, stop_okr{false};
       std::thread okr([&] { std::string acc; while (!stop_okr) { std::string d = drain(P[0], 100); acc += d; size_t pos; while ((pos = acc.find('\r')) != std::string::npos) { std::string l = acc.substr(0, pos); acc.erase(0, pos + 1);
-          if (l == "AT+COPS?") put(P[0], "\r\n+COPS: 0,0,\"Test Net\"\r\n\r\nOK\r\n"); else if (!l.empty()) put(P[0], "\r\nOK\r\n"); if (l == "ATD2055551212;") dialed = true; } } });
+          if (l == "AT+COPS?") put(P[0], "\r\n+COPS: 0,0,\"Test Net\"\r\n\r\nOK\r\n"); else if (!l.empty()) put(P[0], "\r\nOK\r\n"); if (l == "ATD8005550112;") dialed = true; } } });
       CHK(waitFor(v, vr, "+CIEV: 5,5", 5000), "real phone signal (5 bars) replaces the fake 4 on the vehicle");
-      vr.clear(); put(v, "ATD2055551212;\r");
+      vr.clear(); put(v, "ATD8005550112;\r");
       { auto end = std::chrono::steady_clock::now() + std::chrono::seconds(8); while (!dialed && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
       CHK(dialed.load(), "vehicle dial is forwarded to the real phone");
       stop_okr = true; okr.join();

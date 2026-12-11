@@ -44,7 +44,19 @@ public:
     void key(int kc, bool down, bool lp) { std::shared_ptr<HuSession> s; { std::lock_guard<std::mutex> lk(m_); s = cur_; } if (s) s->sendKey(kc, down, lp); }
     void setSensorCaps(const std::vector<int>& f, const std::vector<int>& e) { std::lock_guard<std::mutex> lk(m_); veh_fuel_ = f; veh_ev_ = e; }
     void setSensorTypes(const std::vector<int>& t) { std::lock_guard<std::mutex> lk(m_); veh_sensors_ = t; }
+    void setGpsSource(int s) { std::lock_guard<std::mutex> lk(m_); cfg_.gps_source = s ? 1 : 0; std::cout << "[HeadUnit] GPS source: " << (s ? "phone" : "vehicle") << " (next phone session)" << std::endl; }
     void relaySensors(const std::string& raw) { std::shared_ptr<HuSession> s; { std::lock_guard<std::mutex> lk(m_); s = cur_; } if (s) s->relayVehicleSensors(raw); }
+    int motion_ = 0, gear_ = 0;
+    void setGear(int g) { std::shared_ptr<HuSession> s; { std::lock_guard<std::mutex> lk(m_); gear_ = g; s = cur_; }
+#ifdef AA_BRIDGE_DEBUG_SENSORS
+        if (s) s->setGearOverride(g);
+#endif
+    }
+    void setMotion(int m) { std::shared_ptr<HuSession> s; { std::lock_guard<std::mutex> lk(m_); motion_ = m; s = cur_; }
+#ifdef AA_BRIDGE_DEBUG_SENSORS
+        if (s) s->setMotionOverride(m);
+#endif
+    }
     void setSensors(int d, bool n) { std::shared_ptr<HuSession> s; { std::lock_guard<std::mutex> lk(m_); drv_ = d; night_ = n; s = cur_; } if (s) s->setPhoneSensors(d, n); }
     void setVp(const VideoParams& v) { std::lock_guard<std::mutex> lk(m_); vp_ = v; }
     void setWindow(int x, int y, int w, int h) { std::lock_guard<std::mutex> lk(m_); wx_ = x; wy_ = y; ww_ = w; wh_ = h; }
@@ -66,7 +78,12 @@ private:
             if (old) old->stop();
             if (worker_.joinable()) worker_.join();
             auto s = std::make_shared<HuSession>(cfg_, fd);
-            { std::lock_guard<std::mutex> lk(m_); s->onUiConfigReply = ui_reply_; s->setVehicleSensorTypes(veh_sensors_); s->setVehicleSensorCaps(veh_fuel_, veh_ev_); s->setVideoParams(vp_); if (ww_ > 0) s->setVisibleWindow(wx_, wy_, ww_, wh_); s->setPhoneSensors(drv_, night_); }
+            { std::lock_guard<std::mutex> lk(m_); s->onUiConfigReply = ui_reply_; s->setVehicleSensorTypes(veh_sensors_);
+#ifdef AA_BRIDGE_DEBUG_SENSORS
+                if (motion_) s->setMotionOverride(motion_);
+                if (gear_) s->setGearOverride(gear_);
+#endif
+                s->setVehicleSensorCaps(veh_fuel_, veh_ev_); s->setVideoParams(vp_); if (ww_ > 0) s->setVisibleWindow(wx_, wy_, ww_, wh_); s->setPhoneSensors(drv_, night_); }
             s->setFrameSink([this](const uint8_t* d, size_t n, uint64_t pts) { comp_->pushPhoneFrame(d, n, pts); });
             s->setQueueDepth([this] { return comp_->phoneQueueBytes(); }, 100000);
             if (nav_) {
@@ -98,7 +115,7 @@ private:
                 s->run();
                 if (nav_) nav_->setPhoneSend({});
                 if (media_) media_->setPhoneSend({});
-                if (av_) { av_->phoneAudioStop(0); av_->phoneAudioStop(1); av_->phoneMicRequest(false); av_->clearPhone(); }   // the vehicle must not be left with a stream or microphone nobody feeds
+                if (av_) { av_->phoneGone(); av_->clearPhone(); }   // the vehicle keeps its streams/mic/focus for the grace period: a phone that reconnects gets them back silently (see AvRelay.h: the raw teardown + re-setup hung Sync 4)
                 { std::lock_guard<std::mutex> lk(m_); if (cur_ == s) cur_.reset(); }
                 if (presence_) presence_(false);
                 ::close(fd);
@@ -124,7 +141,7 @@ private:
     std::function<void()> ui_reply_;
     VideoParams vp_;
     int wx_ = 0, wy_ = 0, ww_ = 0, wh_ = 0;
-    int drv_ = 0; bool night_ = false;                     // sensor values for the phone (default: parked, daytime = unrestricted)
+    int drv_ = 0; bool night_ = false;                     // sensor values for the phone (default: parked, daytime)
 };
 
 HeadUnit::HeadUnit(const Config& c, std::shared_ptr<Compositor> comp) : impl_(std::make_unique<Impl>(c, std::move(comp))) {}
@@ -143,6 +160,9 @@ void HeadUnit::setMediaRelay(std::shared_ptr<RawRelay> r) { impl_->setMedia(std:
 void HeadUnit::setVisibleWindow(int x, int y, int w, int h) { impl_->setWindow(x, y, w, h); }
 void HeadUnit::setVideoParams(const VideoParams& v) { impl_->setVp(v); }
 void HeadUnit::setPhoneSensors(int d, bool n) { impl_->setSensors(d, n); }
+void HeadUnit::setGpsSource(int s) { impl_->setGpsSource(s); }
+void HeadUnit::setMotionOverride(int m) { impl_->setMotion(m); }
+void HeadUnit::setGearOverride(int g) { impl_->setGear(g); }
 void HeadUnit::injectTouchFrame(const TouchFrame& f) { impl_->touchFrame(f); }
 void HeadUnit::injectKey(int keycode, bool down, bool longpress) { impl_->key(keycode, down, longpress); }
 void HeadUnit::injectTouch(int x, int y, int a) { impl_->touch(x, y, a); }

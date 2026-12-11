@@ -23,7 +23,10 @@ public:
     void setVisibleWindow(int x, int y, int w, int h);   // truck's visible region; advertised to the phone for sessions that start afterwards
     void injectTouch(int x, int y, int action);
     void setVideoParams(const VideoParams& v);
-    void setPhoneSensors(int driving_status, bool night);   // what the phone is told (current session now, and every session that starts later)
+    void setPhoneSensors(int driving_status, bool night);
+    void setGpsSource(int s);                                // 0 vehicle, 1 phone; sessions that start afterwards use it
+    void setGearOverride(int g);                             // bench/test builds: simulated gear 0 vehicle, 1 P, 2 R, 3 D (no-op in release builds)
+    void setMotionOverride(int mode);                        // bench/test builds: simulated motion 0 vehicle, 1 parked, 2 moving (no-op in release builds); applies to later sessions too
     void setAvRelay(std::shared_ptr<AvRelay> r);     // audio / microphone / control hub (phone side)
     void setVehicleSensorCaps(const std::vector<int>& fuel, const std::vector<int>& ev);   // fuel types / EV connector types the vehicle declares (advertised to the phone)
     void setVehicleSensorTypes(const std::vector<int>& offered);   // sensors the vehicle offers (advertised to phones that connect afterwards)

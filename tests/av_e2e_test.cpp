@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
     piPhone.onControlRaw = [&](uint16_t id, const std::string& b) { relay.controlFromPhone(id, b); };
     relay.setPhone([&](uint64_t ts, const uint8_t* p, size_t n) { piPhone.sendMic(ts, p, n); }, [&](uint16_t id, const std::string& b) { piPhone.sendControl(id, b); });
 
-    // ui38a: the phone's stream can start BEFORE the vehicle's audio channels are discovered (key cycle: phone faster than Sync). The wish must survive.
+    // Observed: the phone's stream can start BEFORE the vehicle's audio channels are discovered (key cycle: phone faster than Sync). The wish must survive.
     relay.controlFromPhone(18, std::string("\x08\x01", 2));      // the phone's AudioFocusRequest GAIN, before the vehicle exists (start-up USB flap case)
     relay.phoneAudioStart(0, 7);
     std::thread t1([&] { truck.run(); }), t2([&] { piTruck.run(); }), t3([&] { piPhone.run(); }), t4([&] { phone.run(); });

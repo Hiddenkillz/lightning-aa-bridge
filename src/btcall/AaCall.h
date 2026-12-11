@@ -36,7 +36,7 @@ public:
         std::function<void(const std::string&)> log;
     };
     Hooks hooks;
-    int gain_pct = 100;            // downlink gain. The Pixel's call audio already peaks near 60% of full scale (log): a boost only clips it. A soft limiter catches the rest.
+    int gain_pct = 100;            // downlink gain. The phone's call audio already peaks near 60% of full scale (log): a boost only clips it. A soft limiter catches the rest.
     int mic_gain_pct = 100;        // uplink gain on top of the automatic gain
     bool agc = true;               // automatic mic gain: the vehicle microphone arrives ~35 dB below full scale
     int agc_target = 7000, agc_max = 16;

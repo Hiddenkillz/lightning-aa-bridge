@@ -1,0 +1,1 @@
+root=/dev/mmcblk0p5 rootfstype=squashfs ro rootwait init=/usr/sbin/aab-init console=tty1 quiet loglevel=4 cgroup_enable=memory

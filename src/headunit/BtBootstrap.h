@@ -21,6 +21,7 @@
 #include <string>
 #include "../Config.h"
 #include "../btcall/AaCall.h"
+#include "BtSnapshot.h"
 
 namespace btboot {
 struct WifiParams { std::string ip, ssid, key, bssid; int port = 5277; };
@@ -43,6 +44,11 @@ public:
     void setAaCall(std::shared_ptr<btcall::AaCall> a);   // bt_call_aa: where the phone's call audio goes (set before start())
     std::string pairAddress();      // the Bluetooth address to announce to the vehicle (dongle if present, else onboard); empty if unknown
     void setPhoneActive(bool on);   // AA session with the phone is up (suppresses the reconnect kick)
+    // Settings > Connections. The callback gets a fresh snapshot on every nudge tick and right after forget()/reset() (never under a lock of ours);
+    // set it before start(). forget/reset run in the background (sync D-Bus calls on their own thread) and log every removal.
+    void setSnapshotCallback(std::function<void(const BtSnapshot&)> cb);
+    void forget(const std::string& addr);   // remove this phone's bond on the phone radio
+    void reset();                            // remove every bond on the phone radio and phones on the vehicle radio (the vehicle stays); phone radio visible again
 private:
     class Impl;
     std::unique_ptr<Impl> impl_;

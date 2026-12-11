@@ -29,6 +29,18 @@ int main() {
     CHECK(L.phone.rect.h == 360 && L.phone.rect.w == 640 && L.phone.rect.x == 320 && L.phone_pane.w == W);
     { Prefs q; q.split_ratio = 0.67; L = compute(Mode::Split, q, 1042, 1080, 640, 480, true, true); CHECK(L.phone_pane.h == 722 && L.camera.rect.y >= 722); }   // explicit 2/3
     { Prefs q; L = compute(Mode::Split, q, 1042, 1080, 640, 480, true, true); CHECK(L.phone_pane.h == 540 && L.camera.rect.h > 0 && L.camera.rect.h <= 540); }   // the real window, default 1/2
+    {   // split_cover: the camera COVERS its split pane (no letterbox): 16:9 source, 2/3 split on the real window -> pane 1042x358, crop trimmed to that aspect, safe zone respected
+        splitCover() = true; Prefs q; q.split_ratio = 0.67; L = compute(Mode::Split, q, 1042, 1080, 1280, 720, true, true);
+        CHECK(L.camera.rect.x == 0 && L.camera.rect.w == 1042 && L.camera.rect.y == 722 && L.camera.rect.h == 358);
+        const int cw = 1280 - L.camera_crop.left - L.camera_crop.right, ch = 720 - L.camera_crop.top - L.camera_crop.bottom;
+        CHECK(cw == 1280 && ch >= 432 && ch <= 448 && L.camera_crop.top > 100);                  // full width kept, height trimmed to ~1042:358 around the centre
+        q.roi = {0.0, 0.0, 1.0, 0.5}; L = compute(Mode::Split, q, 1042, 1080, 1280, 720, true, true);
+        CHECK(L.camera_crop.top == 0 && L.camera_crop.bottom >= 272);                             // safe zone = top half: the crop stays inside it
+        { Prefs e; e.split_ratio = 0.67; e.exp_split_cover = true; auto E = compute(Mode::Split, e, 1042, 1080, 1280, 720, true, true);
+          CHECK(E.camera.rect.w == 1042); }
+        splitCover() = false; L = compute(Mode::Split, Prefs(), 1042, 1080, 1280, 720, true, true);
+        CHECK(L.camera.rect.w == 960 && L.camera.rect.h == 540 && L.camera_crop.top == 0);        // default: letterboxed fit, no crop (the cheap path)
+    }
 
     // PIP: phone full, camera in the TOP-RIGHT corner, large, with margin, inside the frame (the default)
     L = compute(Mode::Pip, p, W, H, 640, 480, true, true);
@@ -128,7 +140,7 @@ int main() {
     // phone pane is {0,0,1280,360}; its centre is output (640,180) (touch space is 2x) -> phone frame (640,360)
     a = r.route(1280, 360, Action::Down);       CHECK(a.target == Target::Phone && a.phone_x == 640 && a.phone_y == 360);
     r.route(1280, 360, Action::Up);
-    // the strip below the phone belongs to the camera; its empty corners belong to nobody
+    // the strip below the phone belongs to the camera; its empty (letterbox) corners belong to nobody
     a = r.route(1280, 1400, Action::Down);       CHECK(a.target == Target::Camera);
     r.route(1280, 1400, Action::Up);
     a = r.route(200, 1400, Action::Down);       CHECK(a.target == Target::None);

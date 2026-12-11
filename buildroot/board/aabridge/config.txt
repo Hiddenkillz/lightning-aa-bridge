@@ -1,0 +1,17 @@
+# aa-bridge boot config (one copy per boot slot; identical in A and B, only cmdline.txt differs)
+arm_64bit=1
+kernel=Image
+start_file=start4.elf
+fixup_file=fixup4.dat
+disable_overscan=1
+gpu_mem=128
+enable_uart=0
+# the USB-C port is a USB device toward the vehicle
+dtoverlay=dwc2,dr_mode=peripheral
+# onboard Bluetooth off: both Bluetooth roles live on USB dongles (Wi-Fi unaffected)
+dtoverlay=disable-bt
+# camera / codecs
+dtoverlay=vc4-kms-v3d
+max_framebuffers=2
+# Pi 4 rev 1.4+: 1.8 GHz instead of 1.5 (Raspberry Pi OS sets this by default; the 1080p software encoder needs it)
+arm_boost=1

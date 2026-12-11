@@ -436,7 +436,7 @@ void MdSession::onControlMessage(uint16_t id, const uint8_t* p, size_t n) {
                     for (int u = 0; u < sn.unknown_fields().field_count(); ++u) { const auto& uf = sn.unknown_fields().field(u); if (uf.number() == 1 && uf.type() == google::protobuf::UnknownField::TYPE_VARINT) t = (int)uf.varint(); }     // types newer than our protobuf library (Sync 4 offers 23 and 24)
                     LOG("  sensor offered: type " << t);
                     offered_sensors.push_back(t);
-                    if (t == 3 || t == 7 || t == 8 || t == 10 || t == 13 || (config_.relay_sensors && (t == 2 || t == 4 || t == 5 || t == 6 || t == 23 || t == 24))) sensor_types_.push_back(t);     // speed, parking brake, gear, night mode, driving status (+ compass, rpm, odometer, fuel when relaying)
+                    if (t == 3 || t == 7 || t == 8 || t == 10 || t == 13 || (config_.relay_sensors && (t == 1 || t == 2 || t == 4 || t == 5 || t == 6 || t == 23 || t == 24))) sensor_types_.push_back(t);     // speed, parking brake, gear, night mode, driving status (+ compass, rpm, odometer, fuel when relaying)
                 }
                 LOG("  sensor channel " << sensor_channel_ << " offers " << ch.sensor_source_service().sensors_size() << " sensors; subscribing to " << sensor_types_.size());
                 ids.push_back(sensor_channel_);
@@ -564,7 +564,8 @@ void MdSession::onSensorMessage(uint16_t id, const uint8_t* p, size_t n) {
     for (int i = 0; i < b.night_mode_data_size(); ++i) { LOG("VEHICLE night_mode=" << b.night_mode_data(i).night_mode()); if (onVehicle) onVehicle(7, b.night_mode_data(i).night_mode() ? 1 : 0); }
     if (!changed) return;
     if (!veh_known_ || reverse != veh_reverse_) { veh_reverse_ = reverse; if (onVehicle) onVehicle(1, reverse ? 1 : 0); }
-    if (!veh_known_ || moving != veh_moving_) { veh_moving_ = moving; if (onVehicle) onVehicle(2, moving ? 1 : 0); }
+    if (!veh_known_ || moving != veh_moving_) { veh_moving_ = moving; if (onVehicle) onVehicle(2, moving ? 1 : 0);
+        if (moving) { if (FILE* f = fopen("/run/aab-moving", "w")) fclose(f); } else unlink("/run/aab-moving"); }   // motion flag for the optional home-network station script (not part of the public release): it only runs while parked
     veh_known_ = true;
 }
 
@@ -614,7 +615,7 @@ void MdSession::onVideoMessage(uint16_t id, const uint8_t* p, size_t n) {
     }
 }
 
-// focus_reclaim (ui34a: Sync sent an unsolicited NATIVE focus and never followed with PROJECTED while still forwarding touches -> frozen image for the rest
+// focus_reclaim (observed: Sync sent an unsolicited NATIVE focus and never followed with PROJECTED while still forwarding touches -> frozen image for the rest
 // of the drive). A touch while paused means the projection surface is visible: ask for focus back (VideoFocusRequest, as a phone may); if the vehicle
 // does not answer three requests, resume the video anyway.
 void MdSession::reclaimFocus() {
@@ -710,7 +711,7 @@ void MdSession::sendVideo(const uint8_t* data, size_t size, uint64_t pts_us) {
 // writer: messages -> (encrypt) -> frames -> bulk IN endpoint
 // ---------------------------------------------------------------------------
 // The phone's AudioFocusRequest (18) is held until the vehicle's MEDIA audio channel is ready and goes out right before the (deferred) START.
-// ui57a: in every boot where the phone connected during Sync's start-up USB flap the focus request was replayed at session creation, i.e. before
+// Observed: in every boot where the phone connected during Sync's start-up USB flap the focus request was replayed at session creation, i.e. before
 // Sync had even answered VERSION_REQUEST; the real session then got a START and no focus request -> Sync acked every chunk and played nothing until
 // the user switched apps (a fresh request + START). Other control ids (battery, call availability) still go out immediately.
 void MdSession::sendControl(uint16_t id, const std::string& body) {

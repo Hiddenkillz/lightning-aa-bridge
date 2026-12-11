@@ -258,12 +258,12 @@ void HuSession::onControl(uint16_t id, const uint8_t* p, size_t n) {
 
 void HuSession::sendServiceDiscoveryResponse() {
     ctl::ServiceDiscoveryResponse r;
-    r.set_make("Ford"); r.set_model("F-150 Lightning"); r.set_year("2023"); r.set_vehicle_id("AABR-001");
+    r.set_make("Ford"); r.set_model("F-150 Lightning"); r.set_year(cfg_.hu_year); r.set_vehicle_id("AABR-001");
     r.set_head_unit_make("AA-Bridge"); r.set_head_unit_model("1.0"); r.set_head_unit_software_build("1"); r.set_head_unit_software_version("1.0.0");
     r.set_display_name("AA-Bridge");
     {   // modern phones read headunit_info / driver_position / ping configuration; legacy top-level fields above stay for older ones
         auto* hi = r.mutable_headunit_info();
-        hi->set_make("Ford"); hi->set_model("F-150 Lightning"); hi->set_year("2023"); hi->set_vehicle_id("AABR-001");
+        hi->set_make("Ford"); hi->set_model("F-150 Lightning"); hi->set_year(cfg_.hu_year); hi->set_vehicle_id("AABR-001");
         hi->set_head_unit_make("AA-Bridge"); hi->set_head_unit_model("1.0"); hi->set_head_unit_software_build("1"); hi->set_head_unit_software_version("1.0.0");
         r.set_driver_position(ctl::DRIVER_POSITION_LEFT);
         r.set_session_configuration(0);
@@ -310,14 +310,17 @@ void HuSession::sendServiceDiscoveryResponse() {
         ts->set_type(ins::CAPACITIVE);          // unspecified type may be read as single-touch (two-finger gestures were ignored in truck test 15)
         ts->set_width(vw_ - (win_w_ > 0 ? vw_ - win_w_ : cfg_.hu_width_margin)); ts->set_height(vh_ - (win_h_ > 0 ? vh_ - win_h_ : cfg_.hu_height_margin));
     }
-    {   // sensors: driving status + night mode (so the phone does not restrict its UI)
+    {   // sensors: driving status + night mode (supplied by the bridge from the vehicle's state), location and the relayed vehicle sensors
         auto* s = r.add_channels(); s->set_id(CH_SENSOR);
         auto* ss = s->mutable_sensor_source_service();
         ss->add_sensors()->set_sensor_type(sns::SENSOR_DRIVING_STATUS_DATA);
         ss->add_sensors()->set_sensor_type(sns::SENSOR_NIGHT_MODE);
-        ss->add_sensors()->set_sensor_type(sns::SENSOR_LOCATION);
+        // location: ALWAYS advertised exactly once. Only the FEED differs: vehicle GPS relays Sync's fixes; phone GPS (and the bench-build
+        // parked simulation) sends none. Advertising it consistently keeps the phone's sensor handling identical across builds.
+        ss->add_sensors()->set_sensor_type(sns::SENSOR_LOCATION);   // vehicle GPS: Sync's fixes are relayed (type 1 below); phone GPS: not advertised, so the phone never waits for ours
         { std::lock_guard<std::mutex> l(sensor_m_);
           for (int t : effectiveTypes(relay_types_known_, cfg_.relay_sensors, relay_types_)) {
+              if (t == 1) continue;                                          // advertised once above
               auto* sn = ss->add_sensors();
               if (sns::SensorType_IsValid(t)) sn->set_sensor_type((sns::SensorType)t); else sn->mutable_unknown_fields()->AddVarint(1, (uint64_t)t);     // 23 / 24: newer than our protobuf library
               LOG("advertising relayed vehicle sensor type " << t << (relay_types_known_ ? "" : " (vehicle list not known yet: default set)")); }
@@ -497,8 +500,10 @@ void HuSession::onSensor(uint16_t id, const uint8_t* p, size_t n) {
         else if (type == sns::SENSOR_NIGHT_MODE) { sensor_night_ = true; b.add_night_mode_data()->set_night_mode(night_); }
         else if ([&] { auto e = effectiveTypes(relay_types_known_, cfg_.relay_sensors, relay_types_); return std::find(e.begin(), e.end(), type) != e.end(); }()) {      // relayed vehicle sensor: answer, then send the last reading we have
             relay_started_[type] = true; auto it = relay_cache_.find(type);
-            if (it == relay_cache_.end()) return;
-            lk_cached = it->second; have_cached = true;
+            if (type == 1 && (motion_override_ == 1 || cfg_.gps_source != 0)) return;   // no fix with phone GPS (or the bench parked simulation)
+            const std::string sp = simulatedSensor(type);
+            if (!sp.empty()) { lk_cached = sp; have_cached = true; }
+            else { if (it == relay_cache_.end()) return; lk_cached = it->second; have_cached = true; }
         }
         else return;
     }
@@ -506,14 +511,48 @@ void HuSession::onSensor(uint16_t id, const uint8_t* p, size_t n) {
     enqueue(CH_SENSOR, true, 0x8003, b.SerializeAsString());
 }
 
-static bool isRelayable(int t) { return t == 2 || t == 3 || t == 4 || t == 5 || t == 6 || t == 7 || t == 8 || t == 23 || t == 24; }   // compass speed rpm odometer fuel parking-brake gear
+static bool isRelayable(int t) { return t == 1 || t == 2 || t == 3 || t == 4 || t == 5 || t == 6 || t == 7 || t == 8 || t == 23 || t == 24; }   // location compass speed rpm odometer fuel parking-brake gear   // compass speed rpm odometer fuel parking-brake gear
 void HuSession::setVehicleSensorTypes(const std::vector<int>& offered) {
     std::lock_guard<std::mutex> l(sensor_m_); relay_types_.clear(); relay_types_known_ = !offered.empty() || relay_types_known_;
     if (!cfg_.relay_sensors) return;
     for (int t : offered) if (isRelayable(t) && std::find(relay_types_.begin(), relay_types_.end(), t) == relay_types_.end()) relay_types_.push_back(t);
 }
 // One raw SensorBatch from the vehicle: split by sensor type, remember the last reading of each (sent when the phone subscribes) and forward what the phone subscribed to.
-// Driving status and night mode are NOT forwarded: those are ours (UI overrides). Location/GPS stay the phone's own. Rate limits keep the phone link quiet.
+// Driving status and night mode are NOT forwarded: the bridge supplies those from the vehicle state. Location/GPS stay the phone's own. Rate limits keep the phone link quiet.
+#ifdef AA_BRIDGE_DEBUG_SENSORS
+// Bench/test builds only: substitute simulated vehicle sensor values (speed, gear, parking brake) for the relayed ones, so the
+// relay can be exercised on a bench without a vehicle. Not compiled into release builds (there it always returns "").
+std::string HuSession::simulatedSensor(int type) const {
+    if (type == 8 && gear_override_ != 0) { sns::SensorBatch g;   // simulated gear: exactly this gear, whatever the motion simulation says
+        g.add_gear_data()->set_gear(gear_override_ == 1 ? sns::GEAR_PARK : gear_override_ == 2 ? sns::GEAR_REVERSE : sns::GEAR_DRIVE); return g.SerializeAsString(); }
+    if (motion_override_ == 0) return "";
+    const bool moving = motion_override_ == 2; sns::SensorBatch b;
+    if (type == 3) b.add_speed_data()->set_speed_e3(moving ? 15000 : 0);                 // m/s * 1000 (as the vehicle sends it): 15 m/s ~ 34 mph
+    else if (type == 8) b.add_gear_data()->set_gear(moving ? sns::GEAR_DRIVE : sns::GEAR_PARK);
+    else if (type == 7) b.add_parking_brake_data()->set_parking_brake(!moving);
+    else return "";
+    return b.SerializeAsString();
+}
+void HuSession::setGearOverride(int g) {
+    std::string s;
+    { std::lock_guard<std::mutex> l(sensor_m_); if (gear_override_ == g) return; gear_override_ = g;
+      if (relay_started_[8]) { s = simulatedSensor(8); if (s.empty()) { auto it = relay_cache_.find(8); if (it != relay_cache_.end()) s = it->second; } } }
+    LOG("TEST gear simulation -> " << (g == 0 ? "vehicle value" : g == 1 ? "PARK" : g == 2 ? "REVERSE" : "DRIVE") << (s.empty() ? " (sent when the phone subscribes)" : ", re-sent"));
+    if (!s.empty()) enqueue(CH_SENSOR, true, 0x8003, s);
+}
+void HuSession::setMotionOverride(int mode) {
+    std::vector<std::pair<int, std::string>> out;
+    {
+        std::lock_guard<std::mutex> l(sensor_m_);
+        if (motion_override_ == mode) return; motion_override_ = mode;
+        for (int t : {3, 8, 7}) { if (!relay_started_[t]) continue; std::string s = simulatedSensor(t); if (s.empty()) { auto it = relay_cache_.find(t); if (it != relay_cache_.end()) s = it->second; } if (!s.empty()) out.push_back({t, s}); }
+    }
+    LOG("TEST motion simulation -> " << (mode == 0 ? "vehicle values" : mode == 2 ? "MOVING (15 m/s, D, brake off)" : "PARKED (0, P, brake on)") << ", re-sending " << out.size() << " sensors");
+    for (auto& o : out) enqueue(CH_SENSOR, true, 0x8003, o.second);
+}
+#else
+std::string HuSession::simulatedSensor(int) const { return ""; }
+#endif
 void HuSession::relayVehicleSensors(const std::string& raw) {
     if (!cfg_.relay_sensors) return;
     sns::SensorBatch in; if (!in.ParsePartialFromString(raw)) return;
@@ -523,11 +562,15 @@ void HuSession::relayVehicleSensors(const std::string& raw) {
         if (n <= 0) return; sns::SensorBatch b; fill(b); std::string s = b.SerializeAsString();
         std::lock_guard<std::mutex> l(sensor_m_);
         { auto e = effectiveTypes(relay_types_known_, cfg_.relay_sensors, relay_types_); if (std::find(e.begin(), e.end(), type) == e.end()) return; }
-        relay_cache_[type] = s;
+        relay_cache_[type] = s;                                  // the cache always holds the VEHICLE's value (a bench simulation is applied on the way out)
         if (!relay_started_[type]) return;
         auto& last = relay_last_ms_[type]; if (min_ms > 0 && now - last < min_ms) return;
-        last = now; out.push_back({type, s}); };
+        last = now; { const std::string sp = simulatedSensor(type); out.push_back({type, sp.empty() ? s : sp}); } };
     const int last = 1;
+    // Bench parked simulation (bench/test builds only; always 0 in release builds): the relayed GPS fix carries its own speed and a moving position,
+    // so it would contradict the simulated values. Under the parked simulation no fixes are relayed at all.
+    const int mo = [&] { std::lock_guard<std::mutex> l(sensor_m_); return motion_override_; }();
+    if (cfg_.gps_source == 0 && mo != 1) take(1, in.location_data_size(), [&](sns::SensorBatch& b) { b.add_location_data()->CopyFrom(in.location_data(in.location_data_size() - last)); }, 0);   // every fix (Sync sends ~1/s)
     take(3, in.speed_data_size(), [&](sns::SensorBatch& b) { b.add_speed_data()->CopyFrom(in.speed_data(in.speed_data_size() - last)); }, 200);
     take(8, in.gear_data_size(), [&](sns::SensorBatch& b) { b.add_gear_data()->CopyFrom(in.gear_data(in.gear_data_size() - last)); }, 0);
     take(7, in.parking_brake_data_size(), [&](sns::SensorBatch& b) { b.add_parking_brake_data()->CopyFrom(in.parking_brake_data(in.parking_brake_data_size() - last)); }, 0);

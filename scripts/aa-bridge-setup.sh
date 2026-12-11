@@ -43,8 +43,8 @@ if wifi_unblocked; then echo "[setup] WLAN unblocked"; else echo "[setup] WARNIN
 sleep 1
 
 # ---- Wi-Fi AP ----
-# Basic 11a config is the proven fallback; try 11n/11ac (HT40) first for throughput/latency. Channel = the HOME network's channel (44): the start-up
-# (the AP and a station on the same radio must share a channel: brcmfmac limitation)
+# Basic 11a config is the proven fallback; try 11n/11ac (HT40) first for throughput/latency. Channel: default 44; if you use the optional home-network
+# station, set ap_channel to your home network's channel (brcmfmac needs the AP and a station on the same radio to share one channel).
 cat > /tmp/aa-bridge-hostapd-base.conf << EOT
 interface=${IFACE}
 driver=nl80211
@@ -63,9 +63,10 @@ wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
 EOT
 cp /tmp/aa-bridge-hostapd-base.conf /tmp/aa-bridge-hostapd.conf
+# noscan (skip the 40 MHz coexistence scan) is a Raspberry Pi OS / OpenWrt hostapd extension; stock hostapd rejects the whole file over it
+if strings "$(command -v hostapd)" 2>/dev/null | grep -qx noscan; then echo "noscan=1" >> /tmp/aa-bridge-hostapd.conf; fi
 cat >> /tmp/aa-bridge-hostapd.conf << EOT
 ieee80211n=1
-noscan=1
 ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]
 ieee80211ac=1
 vht_capab=[SHORT-GI-80]

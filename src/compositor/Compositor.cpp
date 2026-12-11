@@ -324,7 +324,7 @@ public:
     }
 
     // GstVideoOrientationMethod: identity 0, 180 2, horiz 4, vert 5.
-    // The requested direction is remembered and CHECKED against the element while camera frames flow (flipHeal): a camera setting that "cancels itself" (ui51a drive: mirror+flip
+    // The requested direction is remembered and CHECKED against the element while camera frames flow (flipHeal): a camera setting that "cancels itself" (observed: mirror+flip
     // saved, picture unflipped until the toggle was re-enabled) is then corrected within a second and logged with the element's actual value, instead of staying wrong.
     void setCameraFlip(bool mirror, bool flip) { markActive();
         const int want = (mirror && flip) ? 2 : mirror ? 4 : flip ? 5 : 0;
@@ -339,7 +339,7 @@ public:
         flip_props_.post([e, n] { gst_util_set_object_arg(G_OBJECT(e), "video-direction", n.c_str()); });
     }
     // Camera layer self-check (same cadence as flipHeal): the mixer pad's actual alpha/xpos/ypos/width/height against what the UI last asked for.
-    // User report (ui54b): a camera picture sometimes shows over the AA placeholder before the phone connects, not movable; the UI's layouts in the log
+    // Observed: a camera picture sometimes shows over the AA placeholder before the phone connects, not movable; the UI's layouts in the log
     // said camera=0. If the layer disagrees with the UI, this logs the pad's real values and re-applies the UI's request.
     void layerHeal() {
         if (!camera_pad_) return;
@@ -594,14 +594,19 @@ private:
         // (sizeimage 4096 < 65536) inside GStreamer's pool and produces no frames.
         // AA_ENCODER=v4l2 re-enables the hardware path for experiments.
         const char* encenv = getenv("AA_ENCODER");
-        bool hw = hasV4L2Codec() && encenv && std::string(encenv) == "v4l2";
-        std::string h264dec = hw ? "v4l2h264dec" : "openh264dec";
+        bool hw = hasV4L2Codec() && encenv && std::string(encenv) == "v4l2" && hasElement("v4l2h264enc");
+        // decode and encode are separate: the old bcm2835-codec bug was on the ENCODER side. The ELEMENT must exist too: /dev/video10 alone is not enough
+        // (observed: the device node existed, GStreamer had no v4l2h264dec, the pipeline failed to parse and the bridge crash-looped 600+ times).
+        const bool hwdec_el = hasElement("v4l2h264dec");
+        const bool hwdec = (hw || (config_.video_hw_decode != 0 && hasV4L2Codec())) && hwdec_el;
+        if ((hw || config_.video_hw_decode != 0) && !hwdec_el) std::cout << "[Compositor] hardware decode asked for but GStreamer has no v4l2h264dec: software decoder used" << std::endl;
+        std::string h264dec = hwdec ? "v4l2h264dec" : "openh264dec";
         std::string h264enc = hw ? "v4l2h264enc"
             : "x264enc tune=zerolatency speed-preset=ultrafast bitrate=" + std::to_string(config_.video_bitrate / 1000) +
               " key-int-max=" + std::to_string(config_.video_fps) + " bframes=0 cabac=false ! video/x-h264,profile=baseline";
         std::cout << "[Compositor] ui overlay: " << (use_blend_ ? "pre-encoder blender (ui_blend=1)" : "compositor layers (ui_blend=0)") << std::endl;
         std::cout << "[Compositor] video path: phone_queue=" << config_.phone_queue << " enc_queue=" << config_.enc_queue << " mixer_alpha=" << config_.mixer_alpha << " mix_latency_ms=" << config_.mix_latency_ms << std::endl;
-        std::cout << "[Compositor] encoder: " << (hw ? "v4l2 (hardware)" : "x264enc (software, baseline)") << std::endl;
+        std::cout << "[Compositor] encoder: " << (hw ? "v4l2 (hardware)" : "x264enc (software, baseline)") << "   phone decoder: " << (hwdec ? "v4l2h264dec (hardware)" : "openh264dec (software)") << std::endl;
 
         // Output caps: H.264 at configured resolution/fps
         std::string out_caps =
@@ -648,9 +653,9 @@ private:
             "    sink_3::width=" + std::to_string(hr.w) + " sink_3::height=" + std::to_string(hr.h) +
             "    sink_4::zorder=4 sink_4::alpha=0 ")
             // The mixer MUST output an alpha-capable format: the compositor converts every pad to the output format, so with I420 here the RGBA UI
-            // layers lost their alpha channel and drew as opaque (black) rectangles over the video (found 2026-10-15; tests/compositor_test alpha2).
+            // layers lost their alpha channel and drew as opaque (black) rectangles over the video (see tests/compositor_test alpha2).
             // A420 keeps alpha through the blend; videoconvert then drops the alpha plane (cheap plane copy) for the I420 encoder.
-            + std::string(((use_blend_ && !round_) || getenv("AA_OUT_I420") || (!use_blend_ && !config_.mixer_alpha)) ? "! video/x-raw,format=I420" : "! video/x-raw,format=A420") + size_caps + " "
+            + std::string(((use_blend_ && !round_) || getenv("AA_OUT_I420") || (!use_blend_ && !config_.mixer_alpha)) ? "! video/x-raw,format=I420" : "! video/x-raw,format=A420") + size_caps + ",colorimetry=bt709,chroma-site=mpeg2 "   // pinned: no pad may drag the whole frame onto another matrix
             // Decouple the mixer from the encoder. The mixer's output timeline must keep pace with real time: if the encoder (software x264) is
             // briefly slower than 30 fps, a blocking push stalls the mixer, its timeline falls behind, and every phone frame (stamped with the
             // real time it arrived) waits in line for its turn: the picture runs seconds behind and only drains when load drops (truck tests
@@ -666,8 +671,11 @@ private:
         // --- Camera branch (RTSP from ESP32), only when configured ---
         if (!config_.camera_device.empty() || config_.camera_test) {
             // The camera enters through an always-present appsrc fed by the CameraFeeder (USB, synthetic or none, hot-pluggable).
+            // colorimetry is DECLARED: without it GStreamer derives it from the frame height (<= 576 lines -> bt601). The split-cover crop (1280x432)
+            // turned the camera bt601, the mixer output followed the last I420 pad (the camera), and from then on the base and the phone went through the
+            // slow generic converter every frame: 4-9 s of lag on the Pi. bt709 is what the 720p frames already were.
             desc += "appsrc name=cam_in format=time is-live=true do-timestamp=true " + appsrcLatency() + " caps=video/x-raw,format=I420,width=" + std::to_string(config_.camera_width) +
-                    ",height=" + std::to_string(config_.camera_height) + ",framerate=" + std::to_string(config_.camera_fps) + "/1 "
+                    ",height=" + std::to_string(config_.camera_height) + ",framerate=" + std::to_string(config_.camera_fps) + "/1,colorimetry=bt709,chroma-site=mpeg2 "
                     "! videoflip name=cam_flip video-direction=identity ! videocrop name=cam_crop ! videoconvert ! video/x-raw,format=" + camFmt + " "
                     "! queue max-size-buffers=0 max-size-bytes=0 max-size-time=500000000 leaky=downstream ! mix.sink_2 ";
             std::cout << "[Compositor] camera: hot-pluggable feeder, device='" << config_.camera_device << "' synthetic_fallback=" << (config_.camera_test ? 1 : 0)
@@ -745,12 +753,16 @@ private:
         GstElement* mix = gst_bin_get_by_name(GST_BIN(pipeline_), "mix");
         if (mix) {
             camera_pad_ = findSinkPad(mix, "sink_2");
+            if (camera_pad_ && config_.cam_resampler >= 0) {   // config cam_resampler: 0 nearest, 1 linear, 2 cubic (GStreamer default), 3 lanczos. Split-cover cost experiment
+                GstStructure* s = gst_structure_new("GstVideoConverter", "GstVideoConverter.resampler-method", GST_TYPE_VIDEO_RESAMPLER_METHOD, (GstVideoResamplerMethod)config_.cam_resampler, nullptr);   // an ENUM: a G_TYPE_INT is silently ignored
+                g_object_set(camera_pad_, "converter-config", s, nullptr); gst_structure_free(s);
+                std::cout << "[Compositor] camera pad resampler method " << config_.cam_resampler << std::endl; }
             phone_pad_  = findSinkPad(mix, "sink_1");
             handle_pad_ = findSinkPad(mix, "sink_3");
             panel_pad_  = findSinkPad(mix, "sink_4");
             handle_src_ = gst_bin_get_by_name(GST_BIN(pipeline_), "ui_handle");
             panel_src_  = gst_bin_get_by_name(GST_BIN(pipeline_), "ui_panel");
-            // The UI's first layout usually arrives before these pads exist (ui59a: every boot started with the camera pad at its pipeline
+            // The UI's first layout usually arrives before these pads exist (observed: every boot started with the camera pad at its pipeline
             // defaults, alpha 1 at 800,450 480x270, i.e. a phantom camera window over the AA placeholder until layerHeal caught it ~1 s later).
             { ui::Layout L; bool have; { std::lock_guard<std::mutex> g(last_layout_m_); L = last_layout_; have = have_layout_; }
               if (have) { std::cout << "[Compositor] re-applying the UI's layout to the fresh mixer pads" << std::endl; applyLayout(L); } }
@@ -853,6 +865,7 @@ private:
         return GST_FLOW_OK;
     }
 
+    static bool hasElement(const char* name) { GstElementFactory* f = gst_element_factory_find(name); if (f) gst_object_unref(f); return f != nullptr; }
     static bool hasV4L2Codec() {
         // Check if bcm2835-codec V4L2 M2M device exists (Pi 4 specific)
         return access("/dev/video10", F_OK) == 0;

@@ -1,6 +1,7 @@
 #include <iostream>
 #include <memory>
 #include <thread>
+#include <algorithm>
 #include <dirent.h>
 #include <fstream>
 #include <sstream>
@@ -67,6 +68,36 @@ int main(int argc, char* argv[]) {
 
     Config config = Config::load("/etc/aa-bridge/aa-bridge.conf");
     trace::enabled = config.log_trace != 0;
+    {   // Settings > Experimental, applied before the Compositor / CallBridge are built; config keys still win when set higher (e.g. forced on in aa-bridge.conf)
+        ui::Prefs exp_prefs;
+        ui::UiController::loadPrefs(config.prefs_path, exp_prefs);
+        {   // SAFE MODE: an experiment that kills the bridge must never cost the driver Android Auto (observed: hardware decode crash-looped with no UI
+            // left to switch it off). Every start is noted in /run/aab-starts (seconds since boot, cleared by a reboot); the 3rd start within 600 s (a hang is killed by the 90 s process watchdog: restarts ~92 s apart) with
+            // a process-level experiment on switches those experiments off in the saved settings and carries on with the proven paths.
+            double up = 0; { std::ifstream u("/proc/uptime"); u >> up; }
+            std::vector<double> starts; { std::ifstream f("/run/aab-starts"); double s; while (f >> s) if (up - s < 600) starts.push_back(s); }
+            starts.push_back(up); { std::ofstream f("/run/aab-starts", std::ios::trunc); for (double s : starts) f << (long long)s << "\n"; }
+            // Second counter, on the DATA partition so it survives reboots: starts that never reached healthy video (reset to 0 once ~10 s of frames have
+            // been encoded, see the thread started after the pipeline). Catches a hang that cannot even be killed (driver stuck in the kernel): the
+            // driver power-cycles the vehicle, and the 3rd boot that never got healthy trips safe mode just the same.
+            int unhealthy = 0; { std::ifstream f("/var/lib/aa-bridge/unhealthy-starts"); f >> unhealthy; } ++unhealthy;
+            { FILE* f = fopen("/var/lib/aa-bridge/unhealthy-starts", "w"); if (f) { fprintf(f, "%d\n", unhealthy); fflush(f); fsync(fileno(f)); fclose(f); } }   // fsync this file only: a global sync() could stall start-up behind an update download
+            const bool risky = exp_prefs.exp_hw_decode || exp_prefs.exp_hd_calling > 0;
+            if (risky && (starts.size() >= 3 || unhealthy >= 3)) {
+                std::cout << "[Experiments] SAFE MODE: " << unhealthy << " starts in a row without healthy video" << std::endl;
+                { std::ofstream f("/var/lib/aa-bridge/unhealthy-starts", std::ios::trunc); f << 0 << "\n"; }
+                std::cout << "[Experiments] SAFE MODE: " << starts.size() << " starts in the last 600 s with experiments on (hw_decode=" << exp_prefs.exp_hw_decode
+                          << " hd_calling=" << exp_prefs.exp_hd_calling << "): switching them off in the saved settings" << std::endl;
+                exp_prefs.exp_hw_decode = false; exp_prefs.exp_hd_calling = 0;
+                ui::UiController::savePrefs(config.prefs_path, exp_prefs);
+                { std::ofstream f("/run/aab-safe-mode"); f << "experiments switched off after " << starts.size() << " starts in 600 s\n"; }
+            }
+        }
+        if (exp_prefs.exp_hw_decode) config.video_hw_decode = 1;
+        config.gps_source = exp_prefs.gps_source;                       // Settings > GPS source (Vehicle / Phone)
+        if (exp_prefs.exp_hd_calling > 0) config.bt_hfp_wbs = std::max(config.bt_hfp_wbs, exp_prefs.exp_hd_calling);
+        std::cout << "[Experiments] hw_decode=" << config.video_hw_decode << " hd_calling=" << config.bt_hfp_wbs << " (prefs)" << std::endl;
+    }
     if (config.log_max_mb > 0) std::thread([mb = config.log_max_mb] {
         for (;;) { sleep(30); if (logrotate::rotateIfLarge(1, (long long)mb * 1024 * 1024)) std::cout << "[aa-bridge] log rotated (previous part kept as aa-bridge.log.1)" << std::endl; }
     }).detach();
@@ -85,7 +116,7 @@ int main(int argc, char* argv[]) {
     // Receives touch from Sync 4 -> forwards to HeadUnit
     auto device = std::make_shared<Device>(config, compositor, headunit);
 
-    // The vehicle's sensor list and fuel/EV declaration are remembered across restarts too (ui54b: the phone connected during Sync's start-up USB flap, was
+    // The vehicle's sensor list and fuel/EV declaration are remembered across restarts too (observed: the phone connected during Sync's start-up USB flap, was
     // offered only the default set without the EV types 23/24 and never saw the battery charge for the whole drive; a phone session cannot be re-advertised).
     auto sensorCacheSave = [path = config.sensor_cache_path](const std::vector<int>& t, const std::vector<int>& f, const std::vector<int>& e) {
         if (path.empty() || t.empty()) return;
@@ -103,7 +134,7 @@ int main(int argc, char* argv[]) {
     if (config.relay_sensors) device->setSensorRelay([&headunit, veh_types, veh_fuel, veh_ev, sensorCacheSave](const std::vector<int>& t) { headunit->setVehicleSensorTypes(t); if (!t.empty()) { *veh_types = t; sensorCacheSave(t, *veh_fuel, *veh_ev); } }, [&headunit](const std::string& raw) { headunit->relayVehicleSensors(raw); });
     // Navigation channel hub: carries turn-by-turn / EV forecast / nav focus between the phone and the vehicle (config relay_nav)
     std::shared_ptr<AvRelay> av;
-    if (config.relay_audio || config.relay_control) { av = std::make_shared<AvRelay>(); headunit->setAvRelay(av); device->setAvRelay(av); }   // audio, microphone and raw control messages
+    if (config.relay_audio || config.relay_control) { av = std::make_shared<AvRelay>(); av->setTiming(config.phone_grace_s * 1000, config.focus_hold_ms, 1000, 500); headunit->setAvRelay(av); device->setAvRelay(av); }   // audio, microphone and raw control messages
     if (config.relay_media_status) { auto mr = std::make_shared<RawRelay>("Media"); headunit->setMediaRelay(mr); device->setMediaRelay(mr); }
     std::shared_ptr<NavRelay> nav;
     if (config.relay_nav) { nav = std::make_shared<NavRelay>(config.nav_require_start); nav->setDecoder(explainNavMessage); headunit->setNavRelay(nav); device->setNavRelay(nav); }
@@ -126,18 +157,23 @@ int main(int argc, char* argv[]) {
         std::cout << "[aa-bridge] phone call audio over Android Auto enabled (bt_call_aa=1, gain " << config.bt_call_aa_gain << "%)" << std::endl;
     } else if (config.bt_call_aa) std::cout << "[aa-bridge] bt_call_aa needs relay_audio=1; call audio over Android Auto stays off" << std::endl;
     if (config.precondition_button && nav) {                         // the strip's battery toggle -> a synthetic charging stop on the vehicle's navigation channel (see NavRelay)
-        NavRelay::PrecondCfg pc; pc.power_w = config.precond_power_w; pc.eta_min = config.precond_eta_min; pc.tz_min = config.precond_tz_min; pc.period_s = config.precond_period_s; pc.name = config.precond_name; pc.mode = config.precond_mode; pc.replay_pos = config.precond_replay_pos; pc.replay_steps = config.precond_replay_steps; pc.replay_name = config.precond_replay_name; pc.replay_road = config.precond_replay_road; pc.replay_field1 = config.precond_replay_field1; pc.replay_field3 = config.precond_replay_field3; pc.replay_plain = config.precond_replay_plain;
+        NavRelay::PrecondCfg pc; pc.power_w = config.precond_power_w; pc.eta_min = config.precond_eta_min; pc.tz_min = config.precond_tz_min; pc.period_s = config.precond_period_s; pc.name = config.precond_name; pc.mode = config.precond_mode; pc.replay_pos = config.precond_replay_pos; pc.replay_steps = config.precond_replay_steps; pc.replay_name = config.precond_replay_name; pc.replay_road = config.precond_replay_road; pc.replay_field1 = config.precond_replay_field1; pc.replay_pos_hex = config.precond_replay_pos_hex; pc.replay_field3 = config.precond_replay_field3; pc.replay_plain = config.precond_replay_plain;
         uictl->setPreconditionSink([nav, pc](bool on) { nav->setPrecondition(on, pc); });
         nav->setPrecondStateCallback([&uictl](bool on) { uictl->setPreconditionState(on); });
         std::cout << "[aa-bridge] battery preconditioning button enabled (mode " << pc.mode << ", replay variant: pos=" << pc.replay_pos << " steps=" << pc.replay_steps << " name='" << pc.replay_name << "' field1=" << pc.replay_field1 << " field3=" << pc.replay_field3 << " plain=" << pc.replay_plain << "): charging stop '" << pc.name << "' " << pc.power_w / 1000 << " kW, ETA now+" << pc.eta_min << " min (tz " << pc.tz_min << " min)" << std::endl;
     }
-    headunit->setPresenceCallback([&uictl, &bt](bool on) { uictl->setPhonePresent(on); bt.setPhoneActive(on); });
+    if (config.bt_bootstrap) {                                       // Settings > Connections: live Bluetooth state, and its Forget / Reset Bluetooth buttons
+        bt.setSnapshotCallback([&uictl](const BtSnapshot& s) { uictl->setBluetooth(s); });
+        uictl->setBluetoothActionSink([&bt](int kind, std::string addr) { if (kind == 1) bt.forget(addr); else if (kind == 2) bt.reset(); });
+    }
+    headunit->setPresenceCallback([&uictl, &bt](bool on) { uictl->setPhonePresent(on); bt.setPhoneActive(on);
+        if (on) { std::ofstream f("/run/aab-phone"); } else ::unlink("/run/aab-phone"); });   // presence flag for the optional home-network station script (not part of the public release): it yields to a live phone session
     uictl->setUiConfigSender([&headunit](int l, int r, int t, int b) { headunit->sendUiConfig(l, r, t, b); });
     headunit->setUiConfigReplyCallback([&uictl] { uictl->reshapeReply(); });
     device->setVideoParamsCallback([&headunit](const VideoParams& v) { headunit->setVideoParams(v); });
     device->setVisibleWindowCallback([&uictl, &headunit](int x, int y, int w, int h) { uictl->setVisibleWindow(x, y, w, h); headunit->setVisibleWindow(x, y, w, h); });
     // The vehicle's window is remembered across restarts: a phone that connects before the vehicle has announced it (Sync's USB link flapping at
-    // start-up, ui51a) is then advertised and laid out for the real window instead of the whole frame.
+    // start-up) is then advertised and laid out for the real window instead of the whole frame.
     if (!config.window_cache_path.empty()) {
         { std::ifstream f(config.window_cache_path); int x = 0, y = 0, w = 0, h = 0; if (f >> x >> y >> w >> h && w > 0 && h > 0) {
             std::cout << "[aa-bridge] window cache: " << w << "x" << h << " at " << x << "," << y << " (from " << config.window_cache_path << ")" << std::endl;
@@ -154,6 +190,11 @@ int main(int argc, char* argv[]) {
     }
     device->setVehicleCallback([&uictl, obdp](int what, int v) { uictl->setTruckSensor(what, v); if (obdp && what == 5 && v >= 0) obdp->setSpeedMps(v / 1000.0); });
     uictl->setPhoneSensorSink([&headunit](int driving_status, bool night) { headunit->setPhoneSensors(driving_status, night); });
+    uictl->setGpsSourceSink([&headunit](int s) { headunit->setGpsSource(s); });
+#ifdef AA_BRIDGE_DEBUG_SENSORS   // bench/test builds only: simulated sensor values from the Debug page
+    uictl->setMotionOverrideSink([&headunit](int mode) { headunit->setMotionOverride(mode); });
+    uictl->setGearOverrideSink([&headunit](int g) { headunit->setGearOverride(g); });
+#endif
     if (config.relay_keys) device->setKeyCallback([&headunit](int kc, bool down, bool lp, int) { headunit->injectKey(kc, down, lp); });
     device->setTouchFrameCallback([&uictl](const TouchFrame& f) { uictl->onTouchFrame(f); });
 
@@ -162,9 +203,8 @@ int main(int argc, char* argv[]) {
     compositor->start();
     uictl->start();
     headunit->start();
-    { std::ifstream s("/var/lib/aa-bridge/cert-refresh.status"); std::string line; if (std::getline(s, line)) std::cout << "[Cert] last start-up refresh over home Wi-Fi: " << line << std::endl; }
     {   // Which phone-side certificate are we presenting to the vehicle, and when does it stop working? (Sync 4 rejects an expired one: AUTH_COMPLETE -24.)
-        // The Pi has no RTC, so its own "days left" would be wrong: log the absolute date, the analyzer on a machine with a real clock does the warning.
+        // The Pi has no RTC, so its own "days left" would be wrong: log the absolute date; check it on a machine with a real clock.
         if (FILE* f = fopen(config.md_cert.c_str(), "r")) {
             if (X509* x = PEM_read_X509(f, nullptr, nullptr, nullptr)) {
                 BIO* b = BIO_new(BIO_s_mem()); ASN1_TIME_print(b, X509_get0_notAfter(x)); char buf[64] = {0}; int n = BIO_read(b, buf, sizeof buf - 1); if (n < 0) n = 0; buf[n] = 0;
@@ -173,6 +213,11 @@ int main(int argc, char* argv[]) {
             fclose(f);
         } else std::cout << "[Cert] WARNING: cannot open " << config.md_cert << std::endl;
     }
+    std::thread([] {   // this start is healthy once ~10 s of video has been encoded: clear the safe-mode counter (see SAFE MODE above)
+        while (g_frame_progress.load() < 300) std::this_thread::sleep_for(std::chrono::seconds(1));
+        { std::ofstream f("/var/lib/aa-bridge/unhealthy-starts", std::ios::trunc); f << 0 << "\n"; }
+        std::cout << "[Experiments] video healthy: safe-mode counter cleared" << std::endl;
+    }).detach();
     HangWatchdog hang_wd(config.hang_watchdog_s > 0 ? config.hang_watchdog_s : 1000000000);
     hang_wd.start();   // pings systemd only while frames flow; harmless when the unit has no WatchdogSec
     WifiWatch wifi_watch;

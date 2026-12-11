@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
+#include <vector>
 #include <functional>
 #include <algorithm>
 #include <sstream>
@@ -218,6 +219,7 @@ private:
                 const bool to = e && g_error_matches(e, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
                 if (r) { LOG(a->what << " ok (" << ms << " ms)"); g_variant_unref(r); } else LOG(a->what << " failed after " << ms << " ms: " << (e ? e->message : "?"));
                 a->self->last_err_ = (!r && e) ? std::string(e->message) : std::string();
+                if (!r && e && a->what.rfind("ConnectProfile", 0) == 0 && a->self->last_err_.find("br-connection-refused") != std::string::npos) a->self->noteRefused(a->dev);
                 if (a->done) a->done(r != nullptr, to);
                 if (e) g_error_free(e);
                 delete a; }, a);
@@ -248,6 +250,7 @@ private:
             if (fd >= 0 && self->call_ && path == "/aabridge/hfpag" && onDongle) { self->call_->onVehicleLink(fd, addrOf(devs)); g_dbus_method_invocation_return_value(inv, nullptr); return; }
             if (fd >= 0 && onDongle) { LOG("closing " << path << " from the vehicle-side adapter (only hands-free belongs there)"); ::close(fd); g_dbus_method_invocation_return_value(inv, nullptr); return; }
             if (path == "/aabridge/aaw" && fd >= 0) {
+                self->clearRefused(addrOf(devs));
                 self->sessions_++;
                 std::thread([self, fd, devs] {
                     self->waitForAp();
@@ -267,10 +270,33 @@ private:
         }
     }
 
-    static void onAgentCall(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar* method,
+    // The VEHICLE radio (call-bridge dongle) is for the vehicle only. A phone paired there by mistake (it shows up as a second device while the
+    // dongle is visible) left the Pi bonded to the phone on two radios; the phone then refused the real one (br-connection-refused). So
+    // pairing requests on the dongle from a phone-class device are rejected, and such bonds are removed when the dongle is set up.
+    static std::mutex& vehM() { static std::mutex m; return m; }
+    static std::string& vehPath() { static std::string s; return s; }
+    static bool isPhoneClass(uint32_t cls) { return ((cls >> 8) & 0x1f) == 0x02; }   // Bluetooth major device class 2 = Phone
+    static uint32_t deviceClass(GDBusConnection* c, const char* dev) {
+        GVariant* r = g_dbus_connection_call_sync(c, "org.bluez", dev, "org.freedesktop.DBus.Properties", "Get", g_variant_new("(ss)", "org.bluez.Device1", "Class"),
+                                                  G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr);
+        if (!r) return 0; GVariant* v = nullptr; g_variant_get(r, "(v)", &v); uint32_t cls = v && g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32) ? g_variant_get_uint32(v) : 0;
+        if (v) g_variant_unref(v); g_variant_unref(r); return cls;
+    }
+    static void onAgentCall(GDBusConnection* conn, const gchar*, const gchar*, const gchar*, const gchar* method,
                             GVariant* params, GDBusMethodInvocation* inv, gpointer) {
         std::string m = method;
         LOG("pairing agent: " << m);
+        if (params && g_variant_n_children(params) > 0) {
+            GVariant* a0 = g_variant_get_child_value(params, 0);
+            if (g_variant_is_of_type(a0, G_VARIANT_TYPE_OBJECT_PATH)) {
+                const std::string dev = g_variant_get_string(a0, nullptr); std::string veh; { std::lock_guard<std::mutex> g(vehM()); veh = vehPath(); }
+                if (!veh.empty() && dev.rfind(veh + "/", 0) == 0 && isPhoneClass(deviceClass(conn, dev.c_str()))) {
+                    LOG("pairing agent: REJECTED " << m << " from a phone on the vehicle radio (" << dev << "): phones pair with the phone radio only");
+                    g_variant_unref(a0); g_dbus_method_invocation_return_dbus_error(inv, "org.bluez.Error.Rejected", "vehicle radio: vehicle only"); return;
+                }
+            }
+            g_variant_unref(a0);
+        }
         if (m == "RequestPinCode") g_dbus_method_invocation_return_value(inv, g_variant_new("(s)", "0000"));
         else if (m == "RequestPasskey") g_dbus_method_invocation_return_value(inv, g_variant_new("(u)", 0u));
         else { (void)params; g_dbus_method_invocation_return_value(inv, nullptr); }   // confirmations/authorizations: accept
@@ -316,19 +342,23 @@ private:
     }
 
     // Self-heal for the phone adapter's visibility: BlueZ (main.conf DiscoverableTimeout, an adapter power cycle, a USB re-enumeration of the dongle) can drop
-    // Discoverable/Pairable behind our back; the user then sees only the vehicle dongle ("Pixel") when trying to pair a phone (ui61 first pairing). Checked each nudge.
-    int disc_heals_ = 0;
-    void healDiscoverable() {
-        GVariant* r = call(ad_.c_str(), "org.freedesktop.DBus.Properties", "Get", g_variant_new("(ss)", "org.bluez.Adapter1", "Discoverable")); if (!r) return;
-        GVariant* v = nullptr; g_variant_get(r, "(v)", &v); const bool disc = v && g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN) && g_variant_get_boolean(v); if (v) g_variant_unref(v); g_variant_unref(r);
-        if (disc) return;
+    // Discoverable/Pairable behind our back; the user then sees only the vehicle-side dongle when trying to pair a phone (observed at first pairing). Checked each nudge.
+    std::atomic<int> disc_heals_{0};
+    void healDiscoverable(bool force = false) {   // force: re-assert even when it still reads discoverable (after Reset Bluetooth)
+        if (!force) {
+            GVariant* r = call(ad_.c_str(), "org.freedesktop.DBus.Properties", "Get", g_variant_new("(ss)", "org.bluez.Adapter1", "Discoverable")); if (!r) return;
+            GVariant* v = nullptr; g_variant_get(r, "(v)", &v); const bool disc = v && g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN) && g_variant_get_boolean(v); if (v) g_variant_unref(v); g_variant_unref(r);
+            if (disc) return;
+        }
         const char* ad = ad_.c_str();
         setProp(ad, "org.bluez.Adapter1", "Powered", g_variant_new_boolean(TRUE));
         setProp(ad, "org.bluez.Adapter1", "Pairable", g_variant_new_boolean(TRUE));
         setProp(ad, "org.bluez.Adapter1", "PairableTimeout", g_variant_new_uint32(0));
         setProp(ad, "org.bluez.Adapter1", "DiscoverableTimeout", g_variant_new_uint32(0));
         setProp(ad, "org.bluez.Adapter1", "Discoverable", g_variant_new_boolean(TRUE));
-        if (++disc_heals_ <= 20 || disc_heals_ % 100 == 0) LOG("phone adapter " << ad_ << " was NOT discoverable: made discoverable+pairable again (" << disc_heals_ << "x)");
+        if (force) { LOG("Connections: phone radio " << ad_ << " pairable + discoverable again"); return; }
+        const int n = ++disc_heals_;
+        if (n <= 20 || n % 100 == 0) LOG("phone adapter " << ad_ << " was NOT discoverable: made discoverable+pairable again (" << n << "x)");
     }
     void nudgePairedPhones() {
         healDiscoverable();
@@ -388,11 +418,11 @@ private:
             } else if (!act || connTargets.empty()) release_wait_ = 0;
         }
         const auto now = std::chrono::steady_clock::now();
-        // ui34a: a nudge during the Android Auto session re-opened the headset profile on the phone and that CLOSED the phone's hands-free link to us
+        // Observed: a nudge during the Android Auto session re-opened the headset profile on the phone and that CLOSED the phone's hands-free link to us
         // (Android treats headset and hands-free as one service). A phone with a session up, or a hands-free link to us, is left alone.
         const bool phone_busy = phone_active_ || (call_ && call_->phoneLinked());
         if (phone_busy != nudge_paused_) { nudge_paused_ = phone_busy; LOG((phone_busy ? std::string("nudges paused (phone session / hands-free link up)") : std::string("nudges resume (no phone session)"))); }
-        // Hands-free keeper (ui35a): the session runs but the phone has no hands-free link to us (it came in as a headset, or the link dropped):
+        // Hands-free keeper: the session runs but the phone has no hands-free link to us (it came in as a headset, or the link dropped):
         // connect the hands-free profile, every bt_hf_keep_s. Never the headset profile here (that is what put the phone in headset mode).
         const bool hf_missing = call_ ? !call_->phoneLinked() : (getenv("AA_TEST_HF_MISSING") != nullptr);
         if (wantHfp() && phone_active_ && hf_missing && !connTargets.empty()) {
@@ -530,6 +560,19 @@ private:
             for (int i = 0; i < 4 && !stopping_; ++i) std::this_thread::sleep_for(std::chrono::seconds(1));
         }
     }
+    void removePhonesOnDongle() {
+        GVariant* r = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", nullptr); if (!r) return;
+        std::vector<std::string> drop;
+        GVariant* objs = g_variant_get_child_value(r, 0); GVariantIter it; g_variant_iter_init(&it, objs); const gchar* path; GVariant* ifaces;
+        while (g_variant_iter_next(&it, "{&o@a{sa{sv}}}", &path, &ifaces)) {
+            if (std::string(path).rfind(dongle_ + "/", 0) == 0) if (GVariant* dev = g_variant_lookup_value(ifaces, "org.bluez.Device1", G_VARIANT_TYPE("a{sv}"))) {
+                guint32 cls = 0; g_variant_lookup(dev, "Class", "u", &cls); if (isPhoneClass(cls)) drop.push_back(path); g_variant_unref(dev); }
+            g_variant_unref(ifaces);
+        }
+        g_variant_unref(objs); g_variant_unref(r);
+        for (const auto& p : drop) { GVariant* x = call(dongle_.c_str(), "org.bluez.Adapter1", "RemoveDevice", g_variant_new("(o)", p.c_str()));
+            LOG("call bridge: removed a phone's pairing from the vehicle radio (" << p << ")" << (x ? "" : " FAILED")); if (x) g_variant_unref(x); }
+    }
     int pairedOnDongle() {
         int n = 0; GVariant* r = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", nullptr); if (!r) return 0;
         GVariant* objs = g_variant_get_child_value(r, 0); GVariantIter it; g_variant_iter_init(&it, objs); const gchar* path; GVariant* ifaces;
@@ -574,6 +617,8 @@ private:
         if (pa.empty() || va.empty()) { LOG("call bridge: adapter address unavailable (phone '" << pa << "', vehicle '" << va << "'); disabled"); return; }
         const char* d = dongle_.c_str();
         setProp(d, "org.bluez.Adapter1", "Powered", g_variant_new_boolean(TRUE));
+        { std::lock_guard<std::mutex> g(vehM()); vehPath() = dongle_; }
+        removePhonesOnDongle();
         setProp(d, "org.bluez.Adapter1", "Alias", g_variant_new_string(cfg_.bt_call_name.c_str()));
         setProp(d, "org.bluez.Adapter1", "Pairable", g_variant_new_boolean(TRUE));
         setProp(d, "org.bluez.Adapter1", "PairableTimeout", g_variant_new_uint32(0));
@@ -582,7 +627,8 @@ private:
         setProp(d, "org.bluez.Adapter1", "Discoverable", g_variant_new_boolean(disc ? TRUE : FALSE));
         setProp(d, "org.bluez.Adapter1", "DiscoverableTimeout", g_variant_new_uint32(0));
         const std::string idx = dongle_.substr(dongle_.rfind("hci") + 3);
-        std::string cmd = "btmgmt --index " + idx + " class 2 3 >/dev/null 2>&1"; int rc = ::system(cmd.c_str());        // look like a smartphone to the vehicle
+        // bounded: btmgmt hung here on most boots, so the vehicle side never came up
+        std::string cmd = "timeout 5 btmgmt --index " + idx + " class 2 3 >/dev/null 2>&1 </dev/null"; int rc = ::system(cmd.c_str());        // look like a smartphone to the vehicle
         LOG("call bridge: dongle " << dongle_ << " (" << va << ") named '" << cfg_.bt_call_name << "', " << paired << " paired vehicle(s), " << (disc ? "VISIBLE for pairing" : "hidden") << ", class cmd rc=" << rc << "; phone adapter " << ad_ << " (" << pa << ")");
         if (cfg_.bt_call_sco_route) for (const std::string& p : {ad_, dongle_}) { std::string why; int id = atoi(p.substr(p.rfind("hci") + 3).c_str()); bool ok = btcall::routeScoToHci(id, &why); LOG("call bridge: SCO routing " << p << ": " << why << (ok ? "" : " (call audio may be silent)")); }
         registerHfp("/aabridge/hfphf", kHfpHf, "Hands-Free unit");
@@ -592,7 +638,139 @@ private:
         bridge_ready_ = true;
         if (cfg_.bt_call_sim) LOG("call bridge: TEST CALL mode on (bt_call_sim): a test call rings on the vehicle " << cfg_.bt_call_sim_delay_s << " s after it links");
     }
-    static gboolean onNudge(gpointer ud) { auto* s = static_cast<Impl*>(ud); if (!s->stopping_) s->nudgePairedPhones(); return G_SOURCE_CONTINUE; }
+    static gboolean onNudge(gpointer ud) {
+        auto* s = static_cast<Impl*>(ud);
+        if (!s->stopping_) { s->nudgePairedPhones(); s->publishSnapshot(); }
+        return G_SOURCE_CONTINUE;
+    }
+
+    // ---- Settings > Connections: snapshot + forget / reset ------------------------------------------------------------
+public:
+    std::function<void(const BtSnapshot&)> snap_cb_;                 // set before start()
+    std::atomic<bool> ready_{false};                                 // the GLib loop runs (conn_ usable)
+    std::atomic<int> actions_{0};                                    // forget/reset threads still running
+    std::mutex refused_m_; std::map<std::string, int> refused_;      // address -> ConnectProfile "br-connection-refused" answers since it last connected
+    static std::string addrOfPath(const std::string& d) {
+        const size_t k = d.rfind("dev_"); std::string a = k == std::string::npos ? std::string() : d.substr(k + 4);
+        for (auto& ch : a) if (ch == '_') ch = ':';
+        return a;
+    }
+    void noteRefused(const std::string& dev) {
+        const std::string a = addrOfPath(dev); if (a.empty()) return;
+        int n = 0; { std::lock_guard<std::mutex> g(refused_m_); n = ++refused_[a]; }
+        if (n == 3) LOG("phone " << a << " refused the bridge 3 times in a row: Connections page advises forgetting it on both sides");
+    }
+    void clearRefused(const std::string& addr) { std::lock_guard<std::mutex> g(refused_m_); refused_.erase(addr); }
+    BtSnapshot buildSnapshot() {
+        BtSnapshot s; const std::string dg = dongle();
+        s.phone_radio = cfg_.bt_name; s.vehicle_radio = dg.empty() ? std::string() : cfg_.bt_call_name; s.vehicle_paired = dg.empty() ? -1 : 0;
+        GVariant* r = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", nullptr); if (!r) return s;
+        std::vector<std::string> resolved;
+        GVariant* objs = g_variant_get_child_value(r, 0); GVariantIter it; g_variant_iter_init(&it, objs); const gchar* path; GVariant* ifaces;
+        while (g_variant_iter_next(&it, "{&o@a{sa{sv}}}", &path, &ifaces)) {
+            const std::string p = path;
+            if (GVariant* ad = g_variant_lookup_value(ifaces, "org.bluez.Adapter1", G_VARIANT_TYPE("a{sv}"))) {
+                const gchar* alias = nullptr; g_variant_lookup(ad, "Alias", "&s", &alias);
+                if (alias && *alias) { if (p == ad_) s.phone_radio = alias; else if (!dg.empty() && p == dg) s.vehicle_radio = alias; }
+                g_variant_unref(ad);
+            }
+            if (GVariant* dev = g_variant_lookup_value(ifaces, "org.bluez.Device1", G_VARIANT_TYPE("a{sv}"))) {
+                gboolean paired = FALSE, conn = FALSE, res = FALSE; guint32 cls = 0; const gchar* alias = nullptr; const gchar* name = nullptr; const gchar* addr = nullptr;
+                g_variant_lookup(dev, "Paired", "b", &paired); g_variant_lookup(dev, "Connected", "b", &conn); g_variant_lookup(dev, "ServicesResolved", "b", &res);
+                g_variant_lookup(dev, "Class", "u", &cls); g_variant_lookup(dev, "Alias", "&s", &alias); g_variant_lookup(dev, "Name", "&s", &name); g_variant_lookup(dev, "Address", "&s", &addr);
+                const std::string a = addr && *addr ? std::string(addr) : addrOfPath(p);
+                const std::string nm = alias && *alias ? std::string(alias) : name && *name ? std::string(name) : a;
+                if (paired && p.rfind(ad_ + "/", 0) == 0) {
+                    if (conn && res) resolved.push_back(a);
+                    BtSnapshot::Dev d; d.name = nm; d.addr = a; d.connected = conn; s.phones.push_back(d);
+                } else if (paired && !dg.empty() && p.rfind(dg + "/", 0) == 0 && !isPhoneClass(cls) && (s.vehicle_paired != 1 || (conn && !s.vehicle_connected))) {
+                    s.vehicle_paired = 1; s.vehicle_name = nm; s.vehicle_connected = conn;
+                }
+                g_variant_unref(dev);
+            }
+            g_variant_unref(ifaces);
+        }
+        g_variant_unref(objs); g_variant_unref(r);
+        {
+            std::lock_guard<std::mutex> g(refused_m_);
+            for (const auto& a : resolved) refused_.erase(a);
+            for (auto& d : s.phones) { auto f = refused_.find(d.addr); d.refused = f == refused_.end() ? 0 : f->second; }
+        }
+        std::sort(s.phones.begin(), s.phones.end(), [](const BtSnapshot::Dev& x, const BtSnapshot::Dev& y) {   // phones refusing the bridge first (their Forget stays on a short screen), then by address
+            const bool rx = x.refused >= 3 && !x.connected, ry = y.refused >= 3 && !y.connected;
+            return rx != ry ? rx : x.addr < y.addr;
+        });
+        return s;
+    }
+    void publishSnapshot() {
+        if (!snap_cb_ || !ready_) return;
+        const BtSnapshot s = buildSnapshot();
+        snap_cb_(s);                                                 // no lock of ours is held here
+    }
+    // The GLib thread's per-device bookkeeping (trust marks, fall-backs, back-offs, logged state) must forget removed devices too, or a phone paired
+    // again at the same path would never be marked Trusted. That state is GLib-thread only: cleared there, from an idle callback.
+    struct Gone { Impl* self; std::vector<std::string> paths; };
+    static gboolean onForgotten(gpointer ud) {
+        auto* g = static_cast<Gone*>(ud);
+        for (const auto& p : g->paths) { g->self->trust_set_.erase(p); g->self->hsp_fallback_.erase(p); g->self->backoff_until_.erase(p); g->self->last_state_.erase(p); }
+        delete g;
+        return G_SOURCE_REMOVE;
+    }
+    void forgotten(const std::vector<std::string>& paths) {
+        for (const auto& p : paths) clearRefused(addrOfPath(p));
+        if (!paths.empty()) g_idle_add(onForgotten, new Gone{this, paths});
+    }
+    bool removeDevice(const std::string& adapter, const std::string& dev, const char* why) {
+        GVariant* x = call(adapter.c_str(), "org.bluez.Adapter1", "RemoveDevice", g_variant_new("(o)", dev.c_str()));
+        LOG("Connections: " << why << ": removed " << dev << (x ? "" : " FAILED"));
+        if (x) g_variant_unref(x);
+        return x != nullptr;
+    }
+    void runAction(const std::string& what, std::function<void()> fn) {
+        if (!ready_) { LOG("Connections: " << what << ": Bluetooth is not running; nothing done"); return; }
+        ++actions_;
+        std::thread([this, what, fn] {
+            LOG("Connections: " << what);
+            fn();
+            publishSnapshot();
+            --actions_;
+        }).detach();
+    }
+    void forget(const std::string& addr) {
+        if (addr.empty()) return;
+        runAction("forget " + addr, [this, addr] {
+            std::string under = addr; for (char& ch : under) if (ch == ':') ch = '_';
+            const std::string dev = ad_ + "/dev_" + under;
+            if (removeDevice(ad_, dev, "forget")) forgotten({dev});
+        });
+    }
+    void reset() {
+        runAction("reset Bluetooth (all phones; the vehicle stays paired)", [this] {
+            const std::string dg = dongle();
+            std::vector<std::pair<std::string, std::string>> drop;        // adapter, device
+            GVariant* r = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", nullptr);
+            if (r) {
+                GVariant* objs = g_variant_get_child_value(r, 0); GVariantIter it; g_variant_iter_init(&it, objs); const gchar* path; GVariant* ifaces;
+                while (g_variant_iter_next(&it, "{&o@a{sa{sv}}}", &path, &ifaces)) {
+                    const std::string p = path;
+                    if (GVariant* dev = g_variant_lookup_value(ifaces, "org.bluez.Device1", G_VARIANT_TYPE("a{sv}"))) {
+                        guint32 cls = 0; g_variant_lookup(dev, "Class", "u", &cls);
+                        if (p.rfind(ad_ + "/", 0) == 0) drop.push_back({ad_, p});
+                        else if (!dg.empty() && p.rfind(dg + "/", 0) == 0 && isPhoneClass(cls)) drop.push_back({dg, p});
+                        g_variant_unref(dev);
+                    }
+                    g_variant_unref(ifaces);
+                }
+                g_variant_unref(objs); g_variant_unref(r);
+            }
+            std::vector<std::string> gone;
+            for (const auto& d : drop) if (removeDevice(d.first, d.second, d.first == ad_ ? "reset, phone radio" : "reset, phone on the vehicle radio")) gone.push_back(d.second);
+            LOG("Connections: reset removed " << gone.size() << " of " << drop.size() << " device(s)");
+            forgotten(gone);
+            healDiscoverable(true);
+        });
+    }
+private:
 
     void run() {
         GError* e = nullptr;
@@ -658,7 +836,11 @@ private:
         g_timeout_add_seconds(nudge_s_, onNudge, this);
         if (cfg_.bt_pair_proxy) watch_thread_ = std::thread([this] { watchDevices(); });
         if (stopping_) return;
+        ready_ = true;
+        publishSnapshot();
         g_main_loop_run(loop_);
+        ready_ = false;
+        for (int i = 0; i < 300 && actions_ > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));   // a Connections action still talks to D-Bus: let it finish (bounded)
         stopping_ = true; if (watch_thread_.joinable()) watch_thread_.join(); if (car_thread_.joinable()) car_thread_.join(); if (dongle_thread_.joinable()) dongle_thread_.join(); if (call_) { call_->stop(); call_.reset(); }
         g_main_loop_unref(loop_); loop_ = nullptr;
         g_object_unref(conn_); conn_ = nullptr;
@@ -673,3 +855,6 @@ void BtBootstrap::setAaCall(std::shared_ptr<btcall::AaCall> a) { if (impl_) impl
 void BtBootstrap::pairWithCar(const std::string& a) { if (impl_) impl_->pairWithCar(a); }
 std::string BtBootstrap::pairAddress() { return impl_ ? impl_->pairAddress() : std::string(); }
 void BtBootstrap::setPhoneActive(bool on) { if (impl_) impl_->setPhoneActive(on); }
+void BtBootstrap::setSnapshotCallback(std::function<void(const BtSnapshot&)> cb) { if (impl_) impl_->snap_cb_ = std::move(cb); }
+void BtBootstrap::forget(const std::string& addr) { if (impl_) impl_->forget(addr); }
+void BtBootstrap::reset() { if (impl_) impl_->reset(); }

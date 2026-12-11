@@ -7,13 +7,14 @@ exec 9>/run/aa-bridge-health.lock; flock -n 9 || exit 0      # one recorder only
 LOG=/var/log/aa-bridge-health.log
 [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 2000000 ] && mv -f "$LOG" "$LOG.prev"
 echo "=== health recorder start $(date) uptime $(cut -d' ' -f1 /proc/uptime)" >> "$LOG"
-thr() {
-  if [ -r /sys/devices/platform/soc/soc:firmware/get_throttled ]; then cat /sys/devices/platform/soc/soc:firmware/get_throttled
+thr() {   # the soc:firmware/get_throttled node is deprecated (kernel 6.6 logs a WARNING per read): use it only where hwmon has no alarm file (old kernels)
+  if ls /sys/class/hwmon/hwmon*/in0_lcrit_alarm >/dev/null 2>&1; then echo hwmon
   elif command -v vcgencmd >/dev/null 2>&1; then vcgencmd get_throttled | cut -d= -f2
+  elif [ -r /sys/devices/platform/soc/soc:firmware/get_throttled ]; then cat /sys/devices/platform/soc/soc:firmware/get_throttled
   else echo n/a; fi
 }
-# one-shot boot timing (read-only): where the boot time goes. Written into the same log ~60 s after start so read-card picks it up with no changes.
-( sleep 60; { echo "bootanalyze: $(systemd-analyze 2>&1 | head -2 | tr '\n' ' ')"; systemd-analyze blame 2>&1 | head -22 | sed 's/^/bootanalyze: blame /'; systemd-analyze critical-chain 2>&1 | head -18 | sed 's/^/bootanalyze: chain /'; } >> "$LOG" ) </dev/null >/dev/null 2>&1 &
+# one-shot boot timing (read-only): where the boot time goes. Written into the same log ~60 s after start so the usual log readers pick it up.
+command -v systemd-analyze >/dev/null 2>&1 && ( sleep 60; { echo "bootanalyze: $(systemd-analyze 2>&1 | head -2 | tr '\n' ' ')"; systemd-analyze blame 2>&1 | head -22 | sed 's/^/bootanalyze: blame /'; systemd-analyze critical-chain 2>&1 | head -18 | sed 's/^/bootanalyze: chain /'; } >> "$LOG" ) </dev/null >/dev/null 2>&1 &
 while :; do
   T=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
   F=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null)

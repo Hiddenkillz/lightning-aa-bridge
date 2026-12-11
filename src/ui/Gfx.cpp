@@ -9,11 +9,17 @@
 
 namespace ui {
 
-static stbtt_fontinfo& font() {
-    static stbtt_fontinfo f;
+// Two weights of one family (Lato Regular / Bold). Sizes are CSS-like: px = the em size (stbtt_ScaleForMappingEmToPixels), so a 24 px label here is
+// the same size as font-size:24px in the HTML prototype.
+static stbtt_fontinfo& font(bool bold) {
+    static stbtt_fontinfo reg, bld;
     static bool ok = false;
-    if (!ok) { stbtt_InitFont(&f, kFontBold, stbtt_GetFontOffsetForIndex(kFontBold, 0)); ok = true; }
-    return f;
+    if (!ok) {
+        stbtt_InitFont(&reg, kFontRegular, stbtt_GetFontOffsetForIndex(kFontRegular, 0));
+        stbtt_InitFont(&bld, kFontBold, stbtt_GetFontOffsetForIndex(kFontBold, 0));
+        ok = true;
+    }
+    return bold ? bld : reg;
 }
 
 void Canvas::blendPixel(int x, int y, Color c, double cov) {
@@ -44,6 +50,18 @@ void Canvas::fillRoundRect(const Rect& r, double rad, Color c) {
         for (int x = std::max(0, r.x - 1); x < std::min(w_, r.x + r.w + 1); ++x) {
             double d = sdRoundRect(x + 0.5, y + 0.5, r, rad);
             blendPixel(x, y, c, 0.5 - d);
+        }
+}
+
+void Canvas::fillRoundRect4(const Rect& r, double tl, double tr, double br, double bl, Color c) {
+    const double lim = std::min(r.w, r.h) / 2.0;
+    tl = std::min(tl, lim); tr = std::min(tr, lim); br = std::min(br, lim); bl = std::min(bl, lim);
+    const double cx = r.x + r.w / 2.0, cy = r.y + r.h / 2.0;
+    for (int y = std::max(0, r.y - 1); y < std::min(h_, r.y + r.h + 1); ++y)
+        for (int x = std::max(0, r.x - 1); x < std::min(w_, r.x + r.w + 1); ++x) {
+            const double px = x + 0.5, py = y + 0.5;
+            const double rad = py < cy ? (px < cx ? tl : tr) : (px < cx ? bl : br);     // the corner of the quadrant this pixel is in
+            blendPixel(x, y, c, 0.5 - sdRoundRect(px, py, r, rad));
         }
 }
 
@@ -141,9 +159,9 @@ static std::vector<int> decodeUtf8(const std::string& s) {
     return out;
 }
 
-int Canvas::textWidth(const std::string& s, int px) const {
-    stbtt_fontinfo& f = font();
-    float scale = stbtt_ScaleForPixelHeight(&f, (float)px);
+int Canvas::textWidth(const std::string& s, int px, bool bold) const {
+    stbtt_fontinfo& f = font(bold);
+    float scale = stbtt_ScaleForMappingEmToPixels(&f, (float)px);
     double w = 0; int prev = 0;
     for (int cp : decodeUtf8(s)) {
         int adv, lsb; stbtt_GetCodepointHMetrics(&f, cp, &adv, &lsb);
@@ -153,10 +171,10 @@ int Canvas::textWidth(const std::string& s, int px) const {
     return (int)std::ceil(w);
 }
 
-void Canvas::text(int x, int cy, const std::string& s, int px, Color c) {
-    stbtt_fontinfo& f = font();
-    float scale = stbtt_ScaleForPixelHeight(&f, (float)px);
-    int baseline = cy + (int)std::lround(0.364 * px);   // DejaVu cap height ~0.729em: centres capitals/digits on cy
+void Canvas::text(int x, int cy, const std::string& s, int px, Color c, bool bold) {
+    stbtt_fontinfo& f = font(bold);
+    float scale = stbtt_ScaleForMappingEmToPixels(&f, (float)px);
+    int baseline = cy + (int)std::lround(0.36 * px);    // Lato cap height ~0.72 em: centres capitals/digits on cy
     double cx = x; int prev = 0;
     for (int cp : decodeUtf8(s)) {
         int adv, lsb; stbtt_GetCodepointHMetrics(&f, cp, &adv, &lsb);
@@ -172,9 +190,9 @@ void Canvas::text(int x, int cy, const std::string& s, int px, Color c) {
     }
 }
 
-void Canvas::textCentered(const Rect& r, const std::string& s, int px, Color c) {
-    int w = textWidth(s, px);
-    text(r.x + (r.w - w) / 2, r.y + r.h / 2, s, px, c);
+void Canvas::textCentered(const Rect& r, const std::string& s, int px, Color c, bool bold) {
+    int w = textWidth(s, px, bold);
+    text(r.x + (r.w - w) / 2, r.y + r.h / 2, s, px, c, bold);
 }
 
 Rect Canvas::contentBounds() const {

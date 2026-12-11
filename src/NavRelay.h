@@ -64,18 +64,19 @@ public:
     }
 
     // ---- battery preconditioning request (the Debug/strip toggle) ---------------------------------------------------------------------------------
-    // Evidence (drive ui46a, 2026-10-20): the Lightning showed its preconditioning icon while Google Maps routed via a DC fast charger; the only thing on the
+    // Observed in a field test: the Lightning showed its preconditioning icon while Google Maps routed via a DC fast charger; the only thing on the
     // wire was the NavigationState destination list, whose charging-stop entry carries an undocumented sub-message: field 2 { 1: ETA (seconds of day),
-    // 2: 325000 (charger power, W), 3: -1 }. Ordinary destinations never carry it. So the request = NavigationStatus ACTIVE + a NavigationState whose single
+    // 2: charger power (W), 3: -1 }. Ordinary destinations never carry it. So the request = NavigationStatus ACTIVE + a NavigationState whose single
     // destination carries that block, re-sent every few seconds like Maps does; OFF = a state without destinations + NavigationStatus INACTIVE.
-    struct PrecondCfg { int power_w = 325000, eta_min = 15, tz_min = -300, period_s = 2; std::string name = "Battery preconditioning"; std::string mode = "synth";
-                        bool replay_pos = true, replay_steps = true, replay_field3 = true; std::string replay_name, replay_road; long replay_field1 = -1; int replay_plain = 3; };
-    // Captured on the ui47a drive (2026-10-20, a 4.5 mi Maps route to a DC fast charger): Maps sent 4 states without the charging block, then with it; one
-    // NavigationCurrentPosition per state (distance + ETA only, no coordinates). The cluster showed the preconditioning icon on that route. Replayed with the same
-    // structure and sizes; the road / destination TEXT comes from config (precond_replay_road / precond_replay_name) with neutral defaults of the captured lengths.
-    static constexpr const char* kReplayPosition = "0a070a05120130180612190a0a089d381203342e351805120831313a313220504d18e703";
-    static constexpr const char* kDefaultRoad = "toward Charger Rd";      // 17 chars, like the capture
-    static constexpr const char* kDefaultName = "DC Fast Charger 1";      // 17 chars, like the capture
+    struct PrecondCfg { int power_w = 325000, eta_min = 15, tz_min = 0, period_s = 2; std::string name = "Battery preconditioning"; std::string mode = "synth";
+                        bool replay_pos = true, replay_steps = true, replay_field3 = true; std::string replay_name, replay_road, replay_pos_hex; long replay_field1 = 0; int replay_plain = 3; };
+    // "replay" mode follows the message sequence Google Maps uses for a route to a DC fast charger: a few states without the charging block, then with it,
+    // and one NavigationCurrentPosition per state (distance + ETA only, no coordinates). All values below are synthetic placeholders with the same field
+    // layout (1000 m, "0.6", ETA "12:00 PM", 180 s); the road / destination text, field 1 and the position bytes can be set in config
+    // (precond_replay_road / precond_replay_name / precond_replay_field1 / precond_replay_pos_hex).
+    static constexpr const char* kReplayPosition = "0a070a05120130180612190a0a08e8071203302e361805120831323a303020504d18b401";
+    static constexpr const char* kDefaultRoad = "toward Main St";
+    static constexpr const char* kDefaultName = "Charging station";
     // The message built from parts, so single pieces can be varied for the bisect.
     static std::string replayState(const PrecondCfg& pc, bool charger) {
         std::string st;
@@ -89,7 +90,7 @@ public:
         }
         std::string dst; putField(dst, 1, pc.replay_name.empty() ? std::string(kDefaultName) : pc.replay_name);
         if (charger) {
-            std::string blk; putVarint(blk, (1 << 3) | 0); putVarint(blk, (uint64_t)(pc.replay_field1 < 0 ? 100709 : pc.replay_field1));
+            std::string blk; putVarint(blk, (1 << 3) | 0); putVarint(blk, (uint64_t)(pc.replay_field1 < 0 ? 0 : pc.replay_field1));
             putVarint(blk, (2 << 3) | 0); putVarint(blk, (uint64_t)pc.power_w);
             if (pc.replay_field3) { putVarint(blk, (3 << 3) | 0); putVarint(blk, (uint64_t)-1); }
             putField(dst, 2, blk);
@@ -105,7 +106,7 @@ public:
           if (on && phone_nav_active_) { log("preconditioning request refused: the phone is navigating (its route decides)"); on = false; }
           if (on == precond_on_) { if (!on) return; }
           precond_on_ = on; precond_sent_ = 0; start = on && !precond_thread_.joinable(); }
-        if (on) { log(pc.mode == "replay" ? "preconditioning request ON (mode replay): re-sending Google Maps' captured charger route every " + std::to_string(pc.period_s) + " s" : "preconditioning request ON: Sync is told about a charging stop '" + pc.name + "' (" + std::to_string(pc.power_w / 1000) + " kW, ETA now+" + std::to_string(pc.eta_min) + " min) every " + std::to_string(pc.period_s) + " s"); }
+        if (on) { log(pc.mode == "replay" ? "preconditioning request ON (mode replay): re-sending a Maps-style charger route every " + std::to_string(pc.period_s) + " s" : "preconditioning request ON: Sync is told about a charging stop '" + pc.name + "' (" + std::to_string(pc.power_w / 1000) + " kW, ETA now+" + std::to_string(pc.eta_min) + " min) every " + std::to_string(pc.period_s) + " s"); }
         else { log("preconditioning request OFF: destination removed, navigation INACTIVE"); sendPrecond(false); }
         if (start) { precond_run_ = true; precond_thread_ = std::thread([this] { precondLoop(); }); }
         if (on) sendPrecond(true);
@@ -135,8 +136,8 @@ public:
             if (n == 1) truck(0x8003, std::string("\x08\x01", 2));
             PrecondCfg pc; { std::lock_guard<std::mutex> l(m_); pc = pcfg_; }
             const bool charger = n > pc.replay_plain; const std::string st2 = replayState(pc, charger);
-            truck(0x8006, st2); if (pc.replay_pos) truck(0x8007, unhex(kReplayPosition));
-            if (n == 1 || n == pc.replay_plain + 1 || n % 30 == 0) log(std::string("preconditioning (replay of the ui47a Maps capture): sent NavigationState ") + (charger ? "WITH the charging stop" : "without the charging stop yet") + (pc.replay_pos ? " + CurrentPosition" : " (no CurrentPosition)") + (pc.replay_steps ? "" : ", no steps") + (pc.replay_name.empty() ? "" : ", renamed '" + pc.replay_name + "'") + (pc.replay_field1 < 0 ? "" : ", field1=" + std::to_string(pc.replay_field1)) + (pc.replay_field3 ? "" : ", no field3") + ", #" + std::to_string(n) + (n == pc.replay_plain + 1 ? " raw=" + hex(st2, 200) : ""));
+            truck(0x8006, st2); if (pc.replay_pos) truck(0x8007, unhex(pc.replay_pos_hex.empty() ? kReplayPosition : pc.replay_pos_hex.c_str()));
+            if (n == 1 || n == pc.replay_plain + 1 || n % 30 == 0) log(std::string("preconditioning (replay mode): sent NavigationState ") + (charger ? "WITH the charging stop" : "without the charging stop yet") + (pc.replay_pos ? " + CurrentPosition" : " (no CurrentPosition)") + (pc.replay_steps ? "" : ", no steps") + (pc.replay_name.empty() ? "" : ", renamed '" + pc.replay_name + "'") + (pc.replay_field1 <= 0 ? "" : ", field1=" + std::to_string(pc.replay_field1)) + (pc.replay_field3 ? "" : ", no field3") + ", #" + std::to_string(n) + (n == pc.replay_plain + 1 ? " raw=" + hex(st2, 200) : ""));
             return; }
         if (on) { if (n == 1) truck(0x8003, std::string("\x08\x01", 2)); truck(0x8006, st); if (n == 1 || n % 30 == 0) log("preconditioning: sent NavigationState with the charging stop (ETA " + std::to_string(eta / 3600) + ":" + (eta % 3600 / 60 < 10 ? "0" : "") + std::to_string(eta % 3600 / 60) + " local), #" + std::to_string(n) + " raw=" + hex(st, 200)); }
         else { truck(0x8006, st); truck(0x8003, std::string("\x08\x02", 2)); }

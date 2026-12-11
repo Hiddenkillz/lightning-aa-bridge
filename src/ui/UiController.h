@@ -37,6 +37,7 @@
 #include "Layout.h"
 #include "Menu.h"
 #include "../obd/Obd.h"
+#include "../headunit/BtSnapshot.h"
 
 namespace ui {
 
@@ -58,16 +59,29 @@ public:
     void setMoving(bool v);
     // Everything the truck's sensor channel reports (what: 1 reverse, 2 moving, 3 gear enum, 4 parking brake, 5 speed m/s*1000, 6 driving-status mask, 7 night mode).
     void setTruckSensor(int what, int value);
-    // What the phone is told about driving status / night mode (decided here: truck value or a Debug override). Called whenever either changes
+    // What the phone is told about driving status / night mode (decided here: the vehicle's value; bench/test builds: or a Debug simulation). Called whenever either changes
     // and once when installed.
     void setPhoneSensorSink(std::function<void(int driving_status, bool night)> sink);
+#ifdef AA_BRIDGE_DEBUG_SENSORS   // bench/test builds only: the Debug page's simulated sensor values (compiled out of release builds)
+    void setMotionOverrideSink(std::function<void(int mode)> sink) { std::lock_guard<std::mutex> l(m_); motion_sink_ = std::move(sink); }   // Debug driving-status row
+    std::function<void(int)> motion_sink_; int sent_motion_ = -1;
+    void setGearOverrideSink(std::function<void(int g)> sink) { std::lock_guard<std::mutex> l(m_); gear_sink_ = std::move(sink); sent_gear_ = -1; evalSensorsLocked(); }   // Debug Gear row
+    std::function<void(int)> gear_sink_; int sent_gear_ = -1;
+#endif
     // Battery preconditioning toggle (staged; only when config precondition_button=1). The sink is told every change the USER makes; setPreconditionState() is for
     // the other direction (e.g. the vehicle / Maps started it). State is never saved: always OFF after a restart.
     void setPreconditionSink(std::function<void(bool on)> sink) { std::lock_guard<std::mutex> l(m_); precond_sink_ = std::move(sink); }
     void setPreconditionState(bool on);
+    void setGpsSourceSink(std::function<void(int)> f) { gps_sink_ = std::move(f); }   // Settings > GPS source -> HeadUnit (0 vehicle, 1 phone)
+    std::function<void(int)> gps_sink_;
+    bool wake_swallow_ = false;                                   // a wake-zone tap is in progress: its moves/up are not forwarded
     // Vehicle data (OBD-II poller) for the Energy page: a fresh snapshot ~1/s. Only re-renders while the page is shown.
     void setEnergy(const obd::Snapshot& s);
     bool energyShown() const { return cfg_.obd_enable; }
+    // Bluetooth for Settings > Connections: BtBootstrap's snapshot (every nudge tick and after an action; re-renders only while the page is up and
+    // something changed), and where the page's two-tap actions go: kind 1 = forget the phone with this address, 2 = reset (forget all phones).
+    void setBluetooth(const BtSnapshot& s);
+    void setBluetoothActionSink(std::function<void(int kind, std::string addr)> sink) { std::lock_guard<std::mutex> l(m_); bt_sink_ = std::move(sink); }
     bool preconditionOn() const { std::lock_guard<std::mutex> l(m_); return precond_ != 0; }
     void setVisibleWindow(int x, int y, int w, int h);              // from the SDR video margins (AAP UI resolution); w==0: none advertised
     void setTouchGeometry(int touch_w, int touch_h);                 // from service discovery
@@ -108,6 +122,9 @@ public:
 
     static bool loadPrefs(const std::string& path, Prefs& p);
     static bool savePrefs(const std::string& path, const Prefs& p);
+    // Pure parse of one line of /run/aab-update-status ("idle EPOCH" | "checking" | "downloading BYTES TOTAL VERSION" | "installing VERSION" | "staged VERSION" | "failed REASON")
+    // into the two Debug-page SOFTWARE row strings. now_s: wall-clock seconds (for the "Checked N s ago" hint). Unknown/garbage lines leave label/hint empty (Menu shows its own default).
+    static void parseUpdateStatus(const std::string& line, int64_t now_s, std::string& label, std::string& hint);
 
 private:
     // *Locked helpers require m_ held
@@ -154,6 +171,8 @@ private:
     int precond_ = 0;                                   // transient
     obd::Snapshot obd_; bool obd_have_ = false; int64_t energy_render_ms_ = 0;   // last vehicle-data snapshot (Energy page)
     void fillEnergyLocked(Model& m) const;
+    BtSnapshot bt_; bool bt_have_ = false;                 // last Bluetooth snapshot (Connections page)
+    std::function<void(int, std::string)> bt_sink_;
     void evalSensorsLocked();                              // effective reverse (Debug override) + the values sent to the phone
     bool phone_session_ = false;                           // a phone session is up (video may not have started yet)
     bool phone_ = false, camera_ = false, reverse_ = false, moving_ = false, zone_edit_ = false;

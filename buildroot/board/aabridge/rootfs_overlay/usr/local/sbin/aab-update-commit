@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs after aa-bridge has been up for a while on a TRIAL boot: make this slot the default. Without this, the next boot falls back.
+[ -f /run/aab-tryboot ] || exit 0
+CUR=$(cat /run/aab-slot); CURP=$([ "$CUR" = a ] && echo 2 || echo 3); OTHERP=$([ "$CUR" = a ] && echo 3 || echo 2)
+systemctl is-active --quiet aa-bridge.service || { echo "aab-update-commit: aa-bridge not active: NOT committing slot $CUR"; exit 1; }
+grep -q "Pipeline started" /var/log/aa-bridge.log 2>/dev/null || { echo "aab-update-commit: the bridge never started its pipeline: NOT committing"; exit 1; }
+mkdir -p /run/autoboot && mount /dev/mmcblk0p1 /run/autoboot
+printf '[all]\ntryboot_a_b=1\nboot_partition=%s\n[tryboot]\nboot_partition=%s\n' "$CURP" "$OTHERP" > /run/autoboot/autoboot.txt
+sync; umount /run/autoboot; rm -f /run/aab-tryboot /etc/aa-bridge/update-staged
+echo "aab-update-commit: slot $CUR is now the default"

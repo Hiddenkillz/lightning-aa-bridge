@@ -275,7 +275,7 @@ struct Poller::Impl {
         for (auto& d : kTable) table.push_back(ReqState{d, 0, 0, 0, false});
     }
 
-    void log(const std::string& msg) { std::cout << (opt.log_prefix + " " + msg + "\n") << std::flush; }   // one write per line: other threads' lines were spliced into ours (ui62a)
+    void log(const std::string& msg) { std::cout << (opt.log_prefix + " " + msg + "\n") << std::flush; }   // one write per line: other threads' lines were spliced into ours
     void logErrRate(const std::string& msg) {
         int64_t n = nowMs();
         if (n - last_err_log_ms < 10000) return;
@@ -447,7 +447,7 @@ struct Poller::Impl {
             // fallback: if 48F9 never answered within 30 s of its first try, use 480A instead
             ReqState* alt = nullptr;
             for (auto& rs : table) if (rs.def.did == 0x48F9) { alt = &rs; break; }
-            // ui62a boot 3: 48F9 got no answer in the first 30 s (truck still asleep when the Pi booted) and the scheduler then skipped it FOREVER while
+            // Observed: 48F9 got no answer in the first 30 s (truck still asleep when the Pi booted) and the scheduler then skipped it FOREVER while
             // never sending 480A either -> no pack current, no kW, for the whole drive. Now: after 30 s without an answer, alternate 48F9 / 480A; the
             // first one that answers wins (ever_answered), and a sleep/wake cycle starts the clock again.
             if (alt && !alt->ever_answered) {
@@ -503,7 +503,7 @@ struct Poller::Impl {
             snap.errors++;
         } else {
             // NO DATA / timeout: retry soon instead of waiting the whole interval (the hourly health DIDs asked once while the truck was asleep stayed
-            // blank for the entire drive in ui62a).
+            // blank for an entire drive).
             if (rs && rs->def.interval_s > 10) rs->next_due_ms = n + 10000;
         }
         return true;

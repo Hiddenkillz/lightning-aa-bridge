@@ -1,6 +1,9 @@
 // g++ -std=c++17 -pthread -Isrc tests/avrelay_test.cpp -o avrelay_test && ./avrelay_test
 #include "AvRelay.h"
 #include <vector>
+#include <algorithm>
+#include <chrono>
+#include <thread>
 static int fails = 0;
 #define CHK(c, m) do { if (!(c)) { ++fails; std::cout << "FAIL: " << m << std::endl; } else std::cout << "ok: " << m << std::endl; } while (0)
 int main() {
@@ -22,7 +25,7 @@ int main() {
       CHK(rs == 1 && gs == 1 && gsess == 42 && gm, "a new vehicle session is told about the stream the phone is already playing, and the open microphone"); }
     r.clearTruck(); r.phoneAudioStart(0, 1); r.controlFromPhone(23, "B"); CHK(starts == 1 && toTruck.size() == 3, "vehicle session gone: nothing forwarded, no crash");
     r.clearPhone(); r.micDataFromTruck(1, (const uint8_t*)"z", 1); r.controlFromTruck(17, "V"); CHK(toPhone.size() == 2, "phone session gone: nothing forwarded, no crash");
-    {   // audio focus request survives a vehicle session change (ui51a)
+    {   // audio focus request survives a vehicle session change
         AvRelay q; std::vector<std::pair<uint16_t, std::string>> tt;
         q.controlFromPhone(18, std::string("\x08\x01", 2));                                        // GAIN with no vehicle session: remembered
         CHK(q.focusRequest() == std::string("\x08\x01", 2), "focus GAIN with no vehicle session is remembered");
@@ -34,6 +37,44 @@ int main() {
         q.controlFromPhone(18, std::string("\x08\x04", 2)); tt.clear(); q.clearTruck();                 // RELEASE: forgotten
         q.setTruck([](int, int) {}, [](int) {}, [](int, uint64_t, const uint8_t*, size_t) {}, [](bool) {}, [&](uint16_t id, const std::string& b) { tt.push_back({id, b}); });
         CHK(tt.empty() && q.focusRequest().empty(), "after RELEASE nothing is replayed");
+    }
+    {   // STATE RECONCILIATION: the exact sequence that hung Sync 4 (phone link stalls, phone session drops and reconnects within seconds)
+        AvRelay q; q.setTiming(400, 150, 100, 50);                       // grace 0.4 s, release hold 150 ms, focus gap 100 ms, step 50 ms
+        std::vector<std::string> veh;                                     // everything sent to the vehicle, in order
+        q.setTruck([&](int s, int) { veh.push_back("START" + std::to_string(s)); }, [&](int s) { veh.push_back("STOP" + std::to_string(s)); }, [](int, uint64_t, const uint8_t*, size_t) {},
+                   [&](bool o) { veh.push_back(o ? "MIC_OPEN" : "MIC_CLOSE"); }, [&](uint16_t id, const std::string& b) { veh.push_back(id == 18 ? "FOCUS_" + AvRelay::focusName(b) : "CTL"); });
+        const std::string GAIN("\x08\x01", 2), RELEASE("\x08\x04", 2);
+        q.controlFromPhone(18, GAIN); q.phoneAudioStart(0, 1); q.phoneMicRequest(true);
+        CHK(veh.size() == 3 && veh[0] == "FOCUS_GAIN" && veh[1] == "START0" && veh[2] == "MIC_OPEN", "live phone: focus, start and mic reach the vehicle"); veh.clear();
+        q.phoneGone();                                                    // the HeadUnit's session-end path
+        CHK(veh.empty(), "phone gone: NOTHING is sent to the vehicle");
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        q.controlFromPhone(18, RELEASE); q.controlFromPhone(18, GAIN);   // the new session's first act: RELEASE then GAIN 50 ms later (the killer pair)
+        q.phoneAudioStart(0, 2); q.phoneMicRequest(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(700));     // past the grace period: reconcile runs
+        CHK(veh.empty(), "phone back wanting the same things: still NOTHING sent to the vehicle (release+gain cancelled, start/mic suppressed)");
+        CHK(q.suppressedToVehicle() >= 1 && q.vehicleFocus() == GAIN, "the vehicle still holds GAIN");
+        // phone gone for good: after the grace period the vehicle is wound down one step at a time
+        q.phoneGone(); std::this_thread::sleep_for(std::chrono::milliseconds(900));
+        CHK(veh.size() == 3 && veh[0] == "STOP0" && veh[1] == "MIC_CLOSE" && veh[2] == "FOCUS_RELEASE", "phone gone for good: STOP, mic CLOSE, focus RELEASE, in that order, spaced"); veh.clear();
+        // a lone RELEASE from a live phone (user paused): sent after the hold window
+        q.controlFromPhone(18, GAIN); std::this_thread::sleep_for(std::chrono::milliseconds(120)); veh.clear();
+        q.controlFromPhone(18, RELEASE); CHK(veh.empty(), "RELEASE is held"); std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHK(veh.size() == 1 && veh[0] == "FOCUS_RELEASE", "...and sent once the window passes with no GAIN");
+        // ORDER RULE: a START flushes a deferred GAIN ahead of itself (the observed lag-guard-restart silence)
+        q.controlFromPhone(18, GAIN); std::this_thread::sleep_for(std::chrono::milliseconds(120)); veh.clear();
+        q.controlFromPhone(18, RELEASE); std::this_thread::sleep_for(std::chrono::milliseconds(200));   // RELEASE sent after the hold
+        q.controlFromPhone(18, GAIN);                                                                                 // inside the focus gap: deferred
+        CHK(veh.size() == 1 && veh[0] == "FOCUS_RELEASE", "GAIN right after a RELEASE is deferred by the pacing");
+        q.phoneAudioStart(0, 9);
+        CHK(veh.size() == 1, "an audio START inside the focus gap is HELD too (pacing kept: RELEASE and GAIN never close together)");
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        CHK(veh.size() == 3 && veh[1] == "FOCUS_GAIN" && veh[2] == "START0", "...then GAIN goes out and the START right behind it (focus before stream)");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200)); CHK(veh.size() == 3, "nothing is sent twice");
+        q.phoneAudioStop(0); veh.clear();
+        // repeated START from a live phone is not repeated to the vehicle
+        q.phoneAudioStart(1, 5); q.phoneAudioStart(1, 6); CHK(std::count(veh.begin(), veh.end(), "START1") == 1, "a second START for a running stream is suppressed");
+        q.phoneAudioStop(1); q.phoneAudioStop(1); CHK(std::count(veh.begin(), veh.end(), "STOP1") == 1, "a second STOP for a stopped stream is suppressed");
     }
     std::cout << (fails ? "AVRELAY TEST FAILED" : "AVRELAY TEST PASSED") << std::endl; return fails ? 1 : 0;
 }

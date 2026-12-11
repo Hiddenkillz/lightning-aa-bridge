@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <condition_variable>
 #include <deque>
@@ -48,7 +49,7 @@ std::vector<AdapterInfo> listAdapters() {
             AdapterInfo a; a.name = n; a.dev_id = atoi(n.c_str() + 3);
             char buf[512]; ssize_t k = ::readlink(("/sys/class/bluetooth/" + n).c_str(), buf, sizeof buf - 1);
             if (k > 0) { buf[k] = 0; a.usb = std::string(buf).find("/usb") != std::string::npos; }
-            a.address = adapterAddressByIndex(a.dev_id);            // sysfs has no 'address' attribute (ui60b): ask the HCI socket; empty until the adapter was opened once
+            a.address = adapterAddressByIndex(a.dev_id);            // sysfs has no 'address' attribute: ask the HCI socket; empty until the adapter was opened once
             v.push_back(a);
         }
         ::closedir(d);
@@ -76,6 +77,29 @@ bool routeScoToHci(int dev_id, std::string* why) {
 
 static bool parseAddr(const std::string& s, bdaddr_t* out) { return !s.empty() && str2ba(s.c_str(), out) == 0; }
 
+// Start-up capability probe (bt_hfp_wbs 1/2): does this local adapter support transparent (mSBC-capable) SCO? Linux only allows a BT_VOICE_TRANSPARENT
+// SCO socket when the adapter advertises wideband speech (our kernel enables it per-adapter for the ATS2851 dongles); no remote device is needed for
+// the setsockopt check itself, only a bind to the local adapter address.
+static bool probeWideband(const std::string& adapter_addr, std::string* how) {
+    bdaddr_t src;
+    if (!parseAddr(adapter_addr, &src)) { if (how) *how = "no adapter address known yet"; return false; }
+    int s = ::socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_SCO);
+    if (s < 0) { if (how) *how = std::string("socket failed: ") + strerror(errno); return false; }
+    sockaddr_sco la; memset(&la, 0, sizeof la); la.sco_family = AF_BLUETOOTH; bacpy(&la.sco_bdaddr, &src);
+    if (::bind(s, (sockaddr*)&la, sizeof la) < 0) { int e = errno; ::close(s); if (how) *how = std::string("bind failed: ") + strerror(e); return false; }
+    bt_voice v{}; v.setting = BT_VOICE_TRANSPARENT;
+    int rc = ::setsockopt(s, SOL_BLUETOOTH, BT_VOICE, &v, sizeof v);
+    int e = errno; ::close(s);
+    std::ostringstream os; os << "setsockopt BT_VOICE_TRANSPARENT rc=" << rc;
+    if (rc != 0) os << " errno=" << e << " (" << strerror(e) << ")";
+    if (how) *how = os.str();
+    return rc == 0;
+}
+static std::string hciNameFor(const std::string& addr) { for (auto& a : listAdapters()) if (a.address == addr) return a.name; return addr; }
+// sets the SCO voice setting a listening or connecting socket will use for its NEXT connection: transparent (mSBC, 16-bit) or CVSD (the kernel
+// default). Must be applied before connect()/accept() picks it up (bind() for listening sockets is enough; BlueZ reads it again at accept time).
+static void setScoVoice(int s, bool transparent) { bt_voice v{}; v.setting = transparent ? BT_VOICE_TRANSPARENT : BT_VOICE_CVSD_16BIT; ::setsockopt(s, SOL_BLUETOOTH, BT_VOICE, &v, sizeof v); }
+
 class CallBridge::Impl {
 public:
     explicit Impl(const Config& c) : cfg_(c) {
@@ -87,7 +111,7 @@ public:
         core_.vehicle.send = [this](const std::string& s) { veh_out_.post(veh_fd_, s); };
         core_.onCallAudio = [this](bool a) { CLOG(std::string("call audio ") + (a ? "wanted" : "no longer wanted")); audioWanted(a); if (!a) closeAudio("call ended"); };
         core_.vehicle.onReady = [this]() { CLOG("vehicle hands-free link established"); if (cfg_.bt_call_sim) simArm(nowMs());
-            // A call already in progress when the vehicle link comes up (ui54b: the Pi booted mid-call; the phone's audio was offered before the vehicle existed and
+            // A call already in progress when the vehicle link comes up (observed: the Pi booted mid-call; the phone's audio was offered before the vehicle existed and
             // the three attempts to open it were spent while there was no vehicle to bridge to) is moved to the vehicle now, like a real phone pairing mid-call.
             if (core_.audioWanted() && !audio_live_) { hf_sco_tries_ = 0; audio_wanted_ms_ = nowMs(); CLOG("call already active when the vehicle link came up: moving its audio to the vehicle"); } };
         if (cfg_.bt_call_sim) {                                           // test call: the vehicle's answer / hang up / dial drive the staged call instead of a phone
@@ -116,6 +140,13 @@ public:
     }
     void setAdapters(const std::string& phone, const std::string& vehicle) {
         phone_adapter_ = phone; veh_adapter_ = vehicle;
+        bool phone_wbs = false, veh_wbs = false;
+        if (cfg_.bt_hfp_wbs >= 1) {
+            std::string how;
+            if (!phone.empty()) { phone_wbs = probeWideband(phone, &how); CLOG("[Bt] wideband speech: " << hciNameFor(phone) << " " << (phone_wbs ? "supported" : "not supported") << " (" << how << ")"); }
+            if (!vehicle.empty()) { veh_wbs = probeWideband(vehicle, &how); CLOG("[Bt] wideband speech: " << hciNameFor(vehicle) << " " << (veh_wbs ? "supported" : "not supported") << " (" << how << ")"); }
+        }
+        core_.configureWbs(cfg_.bt_hfp_wbs, phone_wbs, veh_wbs);
         if (!accept_.joinable()) accept_ = std::thread([this] { scoAcceptLoop(); });
         if (!vehicle.empty() && !vaccept_.joinable()) vaccept_ = std::thread([this] { vehicleScoAcceptLoop(); });
     }
@@ -179,7 +210,7 @@ private:
     // All of this runs under m_ (tick thread or the vehicle reader). The "phone" events are injected through core_.phone.onIndicator/onClip,
     // so the vehicle sees exactly what a real phone's indicators would produce (+CIEV, RING, +CLIP, call audio wanted).
     enum class Sim { Off, Armed, Ringing, Dialing, Active, Done };
-    static constexpr const char* kSimNumber = "2055550123";
+    static constexpr const char* kSimNumber = "8005550123";
     Sim sim_ = Sim::Off; int64_t sim_t_ = 0; int sim_step_ = 0, sim_calls_ = 0;
     void simArm(int64_t now) { sim_ = Sim::Armed; sim_t_ = now + (int64_t)cfg_.bt_call_sim_delay_s * 1000; CLOG("sim: vehicle hands-free link up; an incoming TEST CALL rings in " << cfg_.bt_call_sim_delay_s << " s"); }
     void simTick(int64_t now) {
@@ -217,7 +248,8 @@ private:
         if (pump_.joinable()) { audio_stop_ = true; pump_.join(); }
         audio_stop_ = false;
         pump_ = std::thread([this, vsrc, vdst] {
-            int vs = connectSco(vsrc, vdst);
+            const bool transparent = resolveVehicleCodec() == 2;             // always false here (no phone leg): sim calls stay CVSD
+            int vs = connectSco(vsrc, vdst, transparent);
             if (vs < 0) { CLOG("sim: the vehicle did not accept call audio (SCO connect failed)"); return; }
             simAudioLoop(vs); ::close(vs);
         });
@@ -262,6 +294,18 @@ private:
         CLOG("sim: call audio finished: tone sent " << sent << " B, mic received " << recv << " B, mic peak overall " << std::max(peak_total, peak) << ", mic saved " << rec_bytes << " B");
     }
 
+    // Resolves what codec the vehicle leg's SCO should use for the call about to open, driving the AgServer +BCS/AT+BCS exchange (if any) to
+    // completion first. Blocks the caller (an audio-opening thread) for up to ~timeout_ms; CallCore::tick (the 100 ms tick thread) drives the
+    // actual timeout via AgServer::tick.
+    int resolveVehicleCodec() {
+        std::mutex wm; std::condition_variable wcv; bool done = false; int codec = 1;
+        core_.vehicle.onAudioCodecSelected = [&](int c, bool) { std::lock_guard<std::mutex> g(wm); codec = c; done = true; wcv.notify_all(); };
+        const bool pending = core_.vehicle.beginAudioOpen(core_.wantVehicleMsbc(), nowMs());
+        if (pending) { std::unique_lock<std::mutex> l(wm); wcv.wait_for(l, std::chrono::milliseconds(2500), [&] { return done; }); }
+        else codec = core_.vehicle.selectedCodec();
+        core_.vehicle.onAudioCodecSelected = nullptr;
+        return codec;
+    }
     // ---- bridging a phone SCO to the vehicle (from the accept loop, or from our own HF-initiated connect) ----------------------------
     void bridgeAudio(int ps, const char* how) {
         if (!run_) { ::close(ps); return; }                                   // shutting down: no new pump
@@ -271,27 +315,37 @@ private:
         bdaddr_t vsrc, vdst;
         if (vaddr.empty() || !parseAddr(veh_adapter_, &vsrc) || !parseAddr(vaddr, &vdst)) { CLOG("no vehicle hands-free link: the call stays on the phone"); ::close(ps); return; }
         closeAudio("new call audio");
+        const int phone_codec = core_.phone.selectedCodec();
+        const int veh_codec = resolveVehicleCodec();
+        if (phone_codec != veh_codec) {
+            CLOG("[Bt] codec mismatch phone=" << (phone_codec == 2 ? "mSBC" : "CVSD") << " vehicle=" << (veh_codec == 2 ? "mSBC" : "CVSD") << ": audio not bridged");
+            ::close(ps); return;
+        }
+        const bool transparent = veh_codec == 2;
         int vs = -1; const char* vhow = "we opened the vehicle link";
         if (cfg_.bt_call_veh_sco == "wait") {                                     // let the vehicle (hands-free side) open its own audio link first
             const int64_t t0 = nowMs();
             while (nowMs() - t0 < cfg_.bt_call_veh_sco_wait_ms && !audio_stop_) { vs = veh_sco_pending_.exchange(-1); if (vs >= 0) break; std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
             if (vs >= 0) vhow = "the VEHICLE opened its link"; else CLOG("the vehicle did not open call audio within " << cfg_.bt_call_veh_sco_wait_ms << " ms: opening it ourselves");
         }
-        if (vs < 0) vs = connectSco(vsrc, vdst);
+        if (vs < 0) vs = connectSco(vsrc, vdst, transparent);
         if (vs < 0) { CLOG("vehicle refused call audio: the call stays on the phone"); ::close(ps); return; }
-        CLOG("call audio up: phone <-> vehicle (" << how << "; " << vhow << "); packet sizes phone " << scoMtu(ps) << " B, vehicle " << scoMtu(vs) << " B (re-chunked to each side)");
+        CLOG("call audio up: phone <-> vehicle (" << how << "; " << vhow << "; " << (transparent ? "mSBC" : "CVSD") << "); [Bt] SCO phone " << (phone_codec == 2 ? "transparent (mSBC)" : "CVSD") << " mtu=" << scoMtu(ps)
+             << ", [Bt] SCO vehicle " << (transparent ? "transparent (mSBC)" : "CVSD") << " mtu=" << scoMtu(vs));
         std::lock_guard<std::mutex> g(audio_m_);
         if (pump_.joinable()) { audio_stop_ = true; pump_.join(); }
         stats_.a_to_b = 0; stats_.b_to_a = 0; stats_.dropped = 0; stats_.err = 0; audio_stop_ = false; audio_live_ = true;
-        pump_ = std::thread([this, ps, vs] {
-            const char* why = pumpAudio(ps, vs, audio_stop_, stats_, 0, cfg_.bt_call_pkt_phone, cfg_.bt_call_pkt_vehicle);
+        const int mtu_phone = transparent ? 0 : cfg_.bt_call_pkt_phone;      // transparent (mSBC) links use the socket's real mtu, never the CVSD unit
+        const int mtu_veh = transparent ? 0 : cfg_.bt_call_pkt_vehicle;
+        pump_ = std::thread([this, ps, vs, mtu_phone, mtu_veh] {
+            const char* why = pumpAudio(ps, vs, audio_stop_, stats_, 0, mtu_phone, mtu_veh);
             if (!audio_stop_ && (strstr(why, "side A") || strstr(why, "phone audio link"))) phone_took_audio_ = true;   // the phone ended it, not us: do not pull it back
             ::close(ps); ::close(vs); audio_live_ = false; audio_down_ms_ = nowMs();
             CLOG("call audio ended: " << why << (stats_.err.load() ? std::string(" (") + strerror(stats_.err.load()) + ")" : "") << "; bytes phone->vehicle " << stats_.a_to_b.load() << ", vehicle->phone " << stats_.b_to_a.load() << ", dropped " << stats_.dropped.load() << "; packet sizes used: to phone " << stats_.mtu_a.load() << " B (it sends " << stats_.rx_a.load() << "), to vehicle " << stats_.mtu_b.load() << " B (it sends " << stats_.rx_b.load() << ")"
                  << (core_.audioWanted() ? "; the call is still active: re-opening audio shortly unless the phone does" : ""));
         });
     }
-    // HF-initiated audio (HFP allows either side to open the SCO link when no codec negotiation is in use). ui36 drive: Sync showed the call but no audio
+    // HF-initiated audio (HFP allows either side to open the SCO link when no codec negotiation is in use). In testing, Sync showed the call but no audio
     // reached the vehicle; the bridge only ever waited for the phone to open audio. Now: call active + no audio for 1.5 s -> we open it; retry after an error.
     std::atomic<bool> phone_took_audio_{false}; int64_t phone_link_ms_ = 0;
     std::atomic<bool> audio_live_{false}; std::atomic<int64_t> audio_down_ms_{0}; int64_t audio_wanted_ms_ = 0; int hf_sco_tries_ = 0; bool hf_sco_busy_ = false; std::thread hf_sco_;
@@ -307,7 +361,7 @@ private:
     int64_t call_start_ms_ = 0, call_audio_ms_ = 0;
     void audioWatch(int64_t now) {                                     // under m_, every 100 ms
         if (!core_.audioWanted() || audio_live_ || hf_sco_busy_ || !phone_linked_ || aa_) return;
-        if (phone_took_audio_) return;                                   // ui58a: the user moved the call to the handset and we kept grabbing it back
+        if (phone_took_audio_) return;                                   // observed: the user moved the call to the handset and we kept grabbing it back
         if (veh_fd_ < 0) { audio_wanted_ms_ = now; hf_sco_tries_ = 0; return; }   // nothing to bridge to yet: the attempts are not spent, the clock restarts when the vehicle link is up
         const int64_t since = std::max(audio_wanted_ms_, audio_down_ms_.load());
         if (since == 0 || now - since < 1500) return;
@@ -319,7 +373,7 @@ private:
             bdaddr_t s, d;
             if (!parseAddr(pa, &s) || !parseAddr(dst, &d)) { CLOG("cannot open call audio to the phone: adapter '" << pa << "' phone '" << dst << "'"); std::lock_guard<std::mutex> g(m_); hf_sco_busy_ = false; return; }
             CLOG("call active but the phone has not opened call audio: opening it ourselves (" << n << "/3)");
-            int ps = connectSco(s, d);
+            int ps = connectSco(s, d, core_.phone.selectedCodec() == 2);
             if (ps < 0) { CLOG("the phone did not accept our call audio link (" << n << "/3)"); { std::lock_guard<std::mutex> g(m_); hf_sco_busy_ = false; } audio_down_ms_ = nowMs(); return; }
             bridgeAudio(ps, "we opened");
             std::lock_guard<std::mutex> g(m_); hf_sco_busy_ = false;
@@ -335,11 +389,14 @@ private:
         if (::bind(ls, (sockaddr*)&la, sizeof la) < 0 || ::listen(ls, 1) < 0) { CLOG("vehicle SCO listen failed: " << strerror(errno)); ::close(ls); return; }
         CLOG("listening for call audio the VEHICLE opens (SCO) on " << veh_adapter_ << " (mode " << cfg_.bt_call_veh_sco << ")");
         while (run_) {
+            setScoVoice(ls, core_.vehicle.selectedCodec() == 2);        // reflects the latest +BCS negotiation result for the next accept
             pollfd p{ls, POLLIN, 0}; if (::poll(&p, 1, 200) <= 0) {
                 int f = veh_sco_pending_.load(); if (f >= 0 && nowMs() - veh_sco_pending_ms_ > 15000) { if (veh_sco_pending_.compare_exchange_strong(f, -1)) { ::close(f); CLOG("vehicle-opened call audio not used within 15 s: closed"); } }
                 continue; }
             sockaddr_sco ra; socklen_t l = sizeof ra; int vs = ::accept(ls, (sockaddr*)&ra, &l); if (vs < 0) continue;
-            char a[18]; ba2str(&ra.sco_bdaddr, a); CLOG("the VEHICLE opened call audio (SCO) from " << a << " itself (mtu " << scoMtu(vs) << ")");
+            char a[18]; ba2str(&ra.sco_bdaddr, a);
+            const bool transparent = core_.vehicle.selectedCodec() == 2;
+            CLOG("the VEHICLE opened call audio (SCO) from " << a << " itself; [Bt] SCO vehicle opened " << (transparent ? "transparent (mSBC)" : "CVSD") << " mtu=" << scoMtu(vs));
             int old = veh_sco_pending_.exchange(vs); veh_sco_pending_ms_ = nowMs(); if (old >= 0) ::close(old);
         }
         ::close(ls);
@@ -354,11 +411,12 @@ private:
         pump_.join();
         CLOG("call audio closed (" << why << ")");
     }
-    int connectSco(const bdaddr_t& src, const bdaddr_t& dst) {
+    int connectSco(const bdaddr_t& src, const bdaddr_t& dst, bool transparent) {
         int s = ::socket(AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC, BTPROTO_SCO);
         if (s < 0) { CLOG("SCO socket failed: " << strerror(errno)); return -1; }
         sockaddr_sco la; memset(&la, 0, sizeof la); la.sco_family = AF_BLUETOOTH; bacpy(&la.sco_bdaddr, &src);
         if (::bind(s, (sockaddr*)&la, sizeof la) < 0) { CLOG("SCO bind failed: " << strerror(errno)); ::close(s); return -1; }
+        setScoVoice(s, transparent);                                 // must be set before connect()
         sockaddr_sco ra; memset(&ra, 0, sizeof ra); ra.sco_family = AF_BLUETOOTH; bacpy(&ra.sco_bdaddr, &dst);
         ::fcntl(s, F_SETFL, ::fcntl(s, F_GETFL) | O_NONBLOCK);
         int r = ::connect(s, (sockaddr*)&ra, sizeof ra);
@@ -377,10 +435,13 @@ private:
         if (::bind(ls, (sockaddr*)&la, sizeof la) < 0 || ::listen(ls, 1) < 0) { CLOG("SCO listen failed: " << strerror(errno)); ::close(ls); return; }
         CLOG("listening for the phone's call audio (SCO) on " << phone_adapter_);
         while (run_) {
+            setScoVoice(ls, core_.phone.selectedCodec() == 2);          // reflects the latest +BCS negotiation result for the next accept
             pollfd p{ls, POLLIN, 0}; if (::poll(&p, 1, 200) <= 0) continue;
             sockaddr_sco ra; socklen_t l = sizeof ra; int ps = ::accept(ls, (sockaddr*)&ra, &l);
             if (ps < 0) continue;
-            char a[18]; ba2str(&ra.sco_bdaddr, a); CLOG("phone opened call audio (SCO) from " << a);
+            char a[18]; ba2str(&ra.sco_bdaddr, a);
+            const bool transparent = core_.phone.selectedCodec() == 2;
+            CLOG("phone opened call audio (SCO) from " << a << "; [Bt] SCO phone opened " << (transparent ? "transparent (mSBC)" : "CVSD") << " mtu=" << scoMtu(ps));
             if (aa_) {                                                       // call audio over Android Auto: no vehicle Bluetooth link needed
                 closeAudio("new call audio");
                 std::lock_guard<std::mutex> g(audio_m_);

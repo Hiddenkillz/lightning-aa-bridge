@@ -103,6 +103,12 @@ private:
 public:
     // Value of the sensors reported to the phone (not to be confused with what the truck reports). Sent now if the phone already subscribed.
     void setPhoneSensors(int driving_status, bool night);
+#ifdef AA_BRIDGE_DEBUG_SENSORS
+    // Bench/test builds only (compiled out of release builds): simulated vehicle sensor values substituted in the relay, so the sensor path can be
+    // exercised without a vehicle: 0 = vehicle values, 1 = parked (0 km/h, P, brake on), 2 = moving (15 m/s, D, brake off). setGearOverride: 0 vehicle, 1 P, 2 R, 3 D.
+    void setMotionOverride(int mode);
+    void setGearOverride(int g);
+#endif
     // Vehicle sensor relay: sensor types the vehicle offers (the relayable ones are advertised to the phone), and raw SensorBatch messages from the vehicle.
     void setVehicleSensorTypes(const std::vector<int>& offered);
     void setVehicleSensorCaps(const std::vector<int>& fuel, const std::vector<int>& ev) { std::lock_guard<std::mutex> l(sensor_m_); relay_fuel_ = fuel; relay_ev_ = ev; }
@@ -174,6 +180,9 @@ private:
     std::atomic<bool> input_open_{false};
     // Sensors toward the phone: the phone asks for each type (START_REQUEST); we answer with the CURRENT value and push every change.
     bool sensor_driving_ = false, sensor_night_ = false;
+    int gear_override_ = 0;                                     // bench simulation: 0 vehicle, 1 Park, 2 Reverse, 3 Drive (always 0 in release builds)
+    int motion_override_ = 0;                                   // see setMotionOverride (always 0 in release builds)
+    std::string simulatedSensor(int type) const;                // bench builds: simulated batch for type 3/7/8; release builds: always empty
     std::mutex ui_m_; bool has_pending_ui_ = false; int pending_ui_[4] = {0, 0, 0, 0};
     bool relay_types_known_ = false;                                 // false until the vehicle's sensor list arrived: then the usual set is offered (the phone may connect first)
     std::vector<int> relay_fuel_, relay_ev_;                         // the vehicle's declared fuel types / EV connector types (an electric truck is an EV to Maps only if the phone is told)

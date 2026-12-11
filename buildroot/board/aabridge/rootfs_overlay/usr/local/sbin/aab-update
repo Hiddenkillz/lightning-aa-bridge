@@ -1,0 +1,19 @@
+#!/bin/sh
+# Install an update bundle into the INACTIVE slot and STAGE it. Nothing restarts: the owner presses "Restart into <version>" on the bridge's
+# Debug page (aab-update-apply). If the new system then does not commit itself (aab-update-commit.service, after the bridge has run healthily)
+# the boot after that is the old slot again. Usage: aab-update <file.swu>
+set -e
+SWU=${1:?file.swu}
+CUR=$(cat /run/aab-slot 2>/dev/null || echo a)
+if [ "$CUR" = a ]; then OTHER=b; OTHERP=3; CURP=2; else OTHER=a; OTHERP=2; CURP=3; fi
+VER=${2:-}   # version: given by the fetcher (the server's version file); else read from the bundle's sw-description
+[ -n "$VER" ] || VER=$(cpio -i --to-stdout sw-description < "$SWU" 2>/dev/null | sed -n 's/.*version *= *"\([^"]*\)".*/\1/p' | head -1)
+echo "aab-update: running slot $CUR, installing $(basename "$SWU") (${VER:-unknown version}) into slot $OTHER"
+swupdate -i "$SWU" -e "stable,slot-$OTHER" -k /etc/swupdate/public.pem -f /etc/swupdate/swupdate.cfg
+# autoboot.txt: the current slot stays the default; [tryboot] points at the new one (only used when apply asks for a tryboot)
+mkdir -p /run/autoboot && mount /dev/mmcblk0p1 /run/autoboot
+# written next to the old file, synced, then renamed: a power cut leaves either the old or the new autoboot.txt, never a half one (no autoboot.txt = no boot)
+printf '[all]\ntryboot_a_b=1\nboot_partition=%s\n[tryboot]\nboot_partition=%s\n' "$CURP" "$OTHERP" > /run/autoboot/autoboot.new
+sync; mv -f /run/autoboot/autoboot.new /run/autoboot/autoboot.txt; sync; umount /run/autoboot
+echo "${VER:-staged}" > /etc/aa-bridge/update-staged.tmp && sync && mv -f /etc/aa-bridge/update-staged.tmp /etc/aa-bridge/update-staged && sync
+echo "aab-update: staged ${VER:-update} in slot $OTHER; waiting for the Debug-page button"

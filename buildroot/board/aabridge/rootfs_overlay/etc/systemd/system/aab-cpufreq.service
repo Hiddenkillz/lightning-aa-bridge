@@ -1,0 +1,12 @@
+[Unit]
+Description=CPU frequency governor: ondemand (the kernel default would hold 600 MHz)
+DefaultDependencies=no
+After=sysinit.target
+Before=aa-bridge.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo ondemand > $g; done; echo "cpufreq: governor $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor) max $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq) kHz"'
+
+[Install]
+WantedBy=multi-user.target

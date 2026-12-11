@@ -1,0 +1,40 @@
+#!/bin/sh
+# aa-bridge pre-init: the root is a read-only squashfs. Give systemd writable /etc and /var (tmpfs overlays), then hand the persistent
+# pieces to the data partition (p7): config + certificates, logs, Bluetooth bonds, bridge state. Everything else is lost at power-off by design.
+# No udev yet at this point: device nodes come from devtmpfs, so use the real node names, never /dev/disk/by-*.
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+say() { echo "aab-init: $*" > /dev/kmsg 2>/dev/null; }
+say "start ($(cat /proc/cmdline))"
+mount -t tmpfs -o mode=0755,size=64M tmpfs /run || say "tmpfs on /run FAILED"
+mkdir -p /run/ov/etc-up /run/ov/etc-work /run/ov/var-up /run/ov/var-work
+mount -t overlay overlay -o lowerdir=/etc,upperdir=/run/ov/etc-up,workdir=/run/ov/etc-work /etc || say "overlay on /etc FAILED"
+mount -t overlay overlay -o lowerdir=/var,upperdir=/run/ov/var-up,workdir=/run/ov/var-work /var || say "overlay on /var FAILED"
+# data partition: the partition after the two root slots on the same disk the root came from
+ROOTDEV=$(sed -n 's/.*root=\([^ ]*\).*/\1/p' /proc/cmdline)
+DATA=$(echo "$ROOTDEV" | sed 's/p[56]$/p7/')
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -b "$DATA" ] && break; sleep 0.5; done
+if [ -b "$DATA" ]; then
+  fsck.ext4 -p "$DATA" >/dev/null 2>&1; say "fsck $DATA rc=$?"
+else
+  say "$DATA never appeared"
+fi
+if [ -b "$DATA" ] && mount -t ext4 -o noatime "$DATA" /data; then
+  for d in aa-bridge log log/journal bluetooth lib; do mkdir -p "/data/$d"; done   # log/journal: systemd keeps the boot journal on the card (readable on a PC)
+  mount --bind /data/aa-bridge /etc/aa-bridge
+  mount --bind /data/log /var/log
+  mount --bind /data/bluetooth /var/lib/bluetooth
+  mount --bind /data/lib /var/lib/aa-bridge
+  if [ ! -s /data/lib/machine-id ]; then tr -d - < /proc/sys/kernel/random/uuid > /data/lib/machine-id; fi   # one identity for the life of the card (journal dir, systemd first-boot)
+  cp /data/lib/machine-id /etc/machine-id
+  say "data partition $DATA mounted"
+else
+  say "DATA PARTITION UNAVAILABLE: running from RAM (nothing persists)"
+fi
+# which slot are we? (for the update tooling and the Debug page)
+case "$ROOTDEV" in *p5) echo a > /run/aab-slot ;; *p6) echo b > /run/aab-slot ;; *) echo "?" > /run/aab-slot ;; esac
+# the node is a big-endian u32: "0 0 0 1" when this boot is the one-shot tryboot of the other slot
+[ -e /proc/device-tree/chosen/bootloader/tryboot ] && [ "$(od -An -tu1 /proc/device-tree/chosen/bootloader/tryboot | tr -d ' \n' | sed 's/^0*//')" = "1" ] && echo 1 > /run/aab-tryboot
+say "slot $(cat /run/aab-slot) tryboot=$([ -f /run/aab-tryboot ] && echo 1 || echo 0); starting systemd"
+exec /lib/systemd/systemd

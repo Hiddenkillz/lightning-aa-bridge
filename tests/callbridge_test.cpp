@@ -43,9 +43,9 @@ int main() {
     vr.clear(); put(V[0], "AT+CIND?\r"); CHK(waitFor(V[0], vr, "+CIND: 1,0,0,0,5,0,4"), "vehicle sees the phone's signal/battery through the bridge");
     vr.clear(); put(V[0], "AT+CLIP=1\r"); waitFor(V[0], vr, "OK"); vr.clear(); put(V[0], "AT+CMER=3,0,0,1\r"); CHK(waitFor(V[0], vr, "OK"), "vehicle enables events");
     // incoming call from the phone
-    vr.clear(); put(P[0], "\r\n+CIEV: 3,1\r\n\r\nRING\r\n\r\n+CLIP: \"2565550142\",129\r\n");
+    vr.clear(); put(P[0], "\r\n+CIEV: 3,1\r\n\r\nRING\r\n\r\n+CLIP: \"8005550142\",129\r\n");
     CHK(waitFor(V[0], vr, "+CIEV: 3,1"), "incoming call state reaches the vehicle");
-    CHK(waitFor(V[0], vr, "+CLIP: \"2565550142\",129", 3000), "vehicle is rung with the caller number");
+    CHK(waitFor(V[0], vr, "+CLIP: \"8005550142\",129", 3000), "vehicle is rung with the caller number");
     // vehicle answers
     put(V[0], "ATA\r"); for (int i = 0; i < 30 && !saw_ata; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     CHK(saw_ata.load(), "the vehicle's answer (ATA) reaches the phone");

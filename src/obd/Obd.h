@@ -1,7 +1,7 @@
 // OBD-II (UDS service 0x22) poller for the Ford F-150 Lightning over an ELM327-compatible USB adapter (vLinker FS).
 // Own thread, own USB device; never touches the Android Auto path. Values are published as a Snapshot with a timestamp per field;
 // a field older than ~3x its poll interval is "stale" and the UI shows a dash, never a frozen number.
-// Request table and formulas: skill reference obd2-lightning-pids.md (pelican.clutch.engineering, confirmed on 2022-2025 trucks).
+// Request table and formulas: public community PID data (pelican.clutch.engineering), confirmed on 2022-2025 trucks.
 #pragma once
 #include <atomic>
 #include <cstdint>

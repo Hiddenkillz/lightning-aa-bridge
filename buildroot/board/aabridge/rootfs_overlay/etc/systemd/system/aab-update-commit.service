@@ -1,0 +1,11 @@
+[Unit]
+Description=Commit a trial boot slot once the bridge is healthy
+After=aa-bridge.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 90
+ExecStart=/usr/local/sbin/aab-update-commit
+
+[Install]
+WantedBy=multi-user.target

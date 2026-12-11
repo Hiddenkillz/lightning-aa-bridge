@@ -1,0 +1,2 @@
+source "$BR2_EXTERNAL_AA_BRIDGE_PATH/package/aasdk/Config.in"
+source "$BR2_EXTERNAL_AA_BRIDGE_PATH/package/aa-bridge/Config.in"

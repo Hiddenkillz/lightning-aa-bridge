@@ -378,7 +378,7 @@ int main(int argc, char** argv) {
     }
     // 4th arg "reshape": the Split layout asks the phone to re-lay its UI out for the 16:9 top pane (UpdateUiConfig), shows a scaled fallback until the phone
     // answers, keeps the fallback when it never answers, and restores the full window when the layout is left or a new phone session starts.
-    // 4th arg "winchange": the phone connected before the vehicle announced its window (ui51a) and was laid out for the whole frame; when the window
+    // 4th arg "winchange": the phone connected before the vehicle announced its window and was laid out for the whole frame; when the window
     // arrives the phone must be told the new layout (one UpdateUiConfig with the window's margins), in Split and in a full-window mode alike.
     if (argc > 4 && std::string(argv[4]) == "winchange") {
         int bad = 0; auto CHK = [&](bool ok, const char* what) { std::cout << "[winchange] " << (ok ? "ok   " : "FAIL ") << what << std::endl; if (!ok) ++bad; };
@@ -530,7 +530,7 @@ int main(int argc, char** argv) {
             if (pass == 0) { CHK(pb.w == 0, "no preconditioning button when the feature is off (default)"); }
             else {
                 CHK(pb.w > 0, "preconditioning button present when enabled");
-                CHK(pb.w > 0 && pb.y > pip.y && pb.y < gear.y, "it sits between the layout buttons and the gear");
+                CHK(pb.w > 0 && pb.y == pip.y && pb.x > pip.x && pb.x < gear.x, "it sits between the layout buttons and the gear (one row in the top bar)");
                 CHK(!pb.intersects(gear) && !pb.intersects(pip), "it does not overlap its neighbours");
                 CHK(pb.x + pb.w <= 1042 + 2 && gear.y + gear.h <= 720, "every pill button is inside the window/strip");
                 CHK(!ctl.preconditionOn(), "starts OFF" );
@@ -709,24 +709,38 @@ int main(int argc, char** argv) {
             CHK(fwd[2].p.size() == 2 && fwd[2].p[0].x == 90 && fwd[2].p[1].x == 230, "move carries both fingers; phone UI area == window so pixels map 1:1");
             std::cout << "[gest] phone coords of the second finger: " << fwd[1].p[1].x << "," << fwd[1].p[1].y << std::endl;
         }
-        {   // Debug overrides: gear override drives the reverse-camera rule; driving/night overrides drive what the phone is told; truck readings flow through
+        {   // Debug page values: night mode (and, in bench/test builds, simulated gear / driving status) drive what the phone is told, never the camera;
+            // the camera follows the truck's real gear; truck readings flow through
             std::atomic<int> sd{-1}, sn{-1}; ctl.setPhoneSensorSink([&](int d, bool n) { sd = d; sn = n ? 1 : 0; });
             wait(100); CHK(sd == 0 && sn == 0, "sensor sink starts at parked/daytime (the behaviour so far)");
             ctl.command("mode aa"); ctl.command("autocam 0"); ctl.command("reverse 0"); wait(200);
-            ctl.command("dbg gear 2"); wait(300); CHK(ctl.mode() == ui::Mode::FullAA, "gear override Reverse alone does nothing while 'camera in reverse' is off");
-            ctl.command("dbg gear 0"); ctl.command("autocam 1"); ctl.command("dbg gear 2"); wait(300);
-            CHK(ctl.mode() == ui::Mode::FullCam, "gear override Reverse switches to the camera (auto-camera on)");
-            ctl.command("dbg gear 3"); wait(300); CHK(ctl.mode() == ui::Mode::FullAA, "gear override Drive returns to the previous layout");
-            ctl.command("dbg gear 0"); ctl.command("reverse 1"); wait(300); CHK(ctl.mode() == ui::Mode::FullCam, "truck reverse (gear = Truck) switches to the camera");
+            ctl.command("autocam 1");
+#ifdef AA_BRIDGE_DEBUG_SENSORS
+            std::atomic<int> sg{-1}; ctl.setGearOverrideSink([&](int g) { sg = g; });
+            ctl.command("dbg gear 2"); wait(300);
+            CHK(sg == 2, "simulated gear Reverse goes to the phone"); CHK(ctl.mode() == ui::Mode::FullAA, "simulated gear never switches the camera (it is what the PHONE is told)");
+            ctl.command("dbg gear 3"); wait(300); CHK(sg == 3 && ctl.mode() == ui::Mode::FullAA, "simulated gear Drive: phone told Drive, layout unchanged");
+            ctl.command("dbg gear 0");
+#endif
+            ctl.command("reverse 1"); wait(300); CHK(ctl.mode() == ui::Mode::FullCam, "truck reverse (gear = Truck) switches to the camera");
             ctl.command("reverse 0"); wait(300); CHK(ctl.mode() == ui::Mode::FullAA, "truck out of reverse returns");
-            ctl.command("dbg driving 2"); wait(200); CHK(sd == 26, "driving override Moving -> phone told 26");
+#ifdef AA_BRIDGE_DEBUG_SENSORS
+            ctl.command("dbg driving 2"); wait(200); CHK(sd == 26, "simulated driving status Moving -> phone told 26");
             ctl.command("dbg driving 0"); ctl.command("truck 6 2"); wait(200); CHK(sd == 2, "driving = Truck follows the truck's own status mask");
-            ctl.command("dbg driving 1"); wait(200); CHK(sd == 0, "driving override Parked -> phone told 0");
+            ctl.command("dbg driving 1"); wait(200); CHK(sd == 0, "simulated driving status Parked -> phone told 0");
+#else
+            ctl.command("dbg driving 2"); ctl.command("dbg gear 2"); ctl.command("truck 6 2"); ctl.command("truck 2 1"); wait(200);
+            CHK(sd == 0, "release builds: no FIFO command changes the driving status the phone is told");
+#endif
             ctl.command("dbg night 2"); wait(200); CHK(sn == 1, "night override Night -> phone told night");
             ctl.command("dbg night 0"); ctl.command("truck 7 1"); wait(200); CHK(sn == 1, "night = Truck follows the truck");
             ctl.command("truck 7 0"); wait(200); CHK(sn == 0, "truck says day -> phone told day");
             ctl.command("dbg night 1"); wait(200); CHK(sn == 0, "night override Day -> phone told day");
-            { std::ifstream pf(s.prefs_path); std::string all((std::istreambuf_iterator<char>(pf)), {}); CHK(all.find("dbg_driving=1") != std::string::npos && all.find("dbg_night=1") != std::string::npos, "Debug overrides persist in the prefs file"); }
+            { std::ifstream pf(s.prefs_path); std::string all((std::istreambuf_iterator<char>(pf)), {}); CHK(all.find("dbg_night=1") != std::string::npos, "Debug page values persist in the prefs file");
+#ifdef AA_BRIDGE_DEBUG_SENSORS
+              CHK(all.find("dbg_driving=1") != std::string::npos, "simulated driving status persists in the prefs file");
+#endif
+            }
         }
         // prefs are written asynchronously (never on the touch path): a change made right before shutdown must still reach the file
         ctl.command("size 0.41"); ctl.stop();

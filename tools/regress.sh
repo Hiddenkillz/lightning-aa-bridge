@@ -1,8 +1,13 @@
 #!/bin/bash
 # Full offline regression on the build host (run detached: nohup tools/regress.sh > /tmp/regress.out 2>&1 < /dev/null &). Prints one line per suite and DONE at the end.
-cd /root/aa-bridge-build/src-aa-bridge/build-x || exit 1
+# Paths: AAB_BUILD_DIR (cross build dir, default build-x in the source tree), AAB_SYSROOT (aarch64 rootfs for qemu, default ../mnt/root next to the
+# source tree), AAB_HU_CERT_DIR (hu_cert.pem + hu_key.pem) and AAB_MD_CERT_DIR (md_cert.pem + md_key.pem) for the TLS end-to-end suites.
+SRCDIR=$(cd "$(dirname "$0")/.." && pwd)
+cd "${AAB_BUILD_DIR:-$SRCDIR/build-x}" || exit 1
 make -j4 2>&1 | grep -E " error|undefined" | head -8
-S=/root/aa-bridge-build/mnt/root; KK=/root/aa-certs/aa-proxy-keys; C=/root/aa-certs/current
+S=${AAB_SYSROOT:-$(cd "$SRCDIR/.." && pwd)/mnt/root}
+KK=${AAB_HU_CERT_DIR:?set AAB_HU_CERT_DIR}
+C=${AAB_MD_CERT_DIR:?set AAB_MD_CERT_DIR}
 export AA_NO_LAGGUARD=1 GST_REGISTRY_FORK=no GST_REGISTRY=/tmp/gst-reg-arm.bin GST_PLUGIN_SYSTEM_PATH=$S/usr/lib/aarch64-linux-gnu/gstreamer-1.0
 Q="qemu-aarch64-static -L $S"
 run() { local name=$1; shift; local o; o=$("$@" 2>&1 | grep -aE 'ALL PASSED|FAIL' | head -4 | tr '\n' ' '); [ -n "$o" ] || o="NO RESULT (timed out or crashed)"; echo "$name: $o"; }

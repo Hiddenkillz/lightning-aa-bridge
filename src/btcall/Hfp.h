@@ -1,12 +1,18 @@
 #pragma once
-// Bluetooth Hands-Free (HFP 1.7, CVSD only) call-control logic for the call bridge. Pure text/state code: no sockets, no BlueZ, fully unit-testable.
+// Bluetooth Hands-Free (HFP 1.7) call-control logic for the call bridge. Pure text/state code: no sockets, no BlueZ, fully unit-testable.
 //
-//   Pixel (Audio Gateway) --RFCOMM--> HfClient     (we are the "car kit" toward the phone)
+//   Phone (Audio Gateway) --RFCOMM--> HfClient     (we are the "car kit" toward the phone)
 //   Sync 4 (Hands-Free)   --RFCOMM--> AgServer     (we are the "phone" toward the vehicle)
 //   CallCore joins the two: indicator changes, caller id and ringing flow phone -> vehicle, answer / hang up / dial flow vehicle -> phone.
 //
-// Deliberately NOT claimed anywhere: codec negotiation (so audio is always 8 kHz CVSD and can be copied between the two SCO links untouched),
-// 3-way calling, in-band ring tone (the vehicle plays its own ring).
+// Codec negotiation (HFP 1.7 secs 4.2 / 4.11, mSBC wideband speech) is OFF by default (bt_hfp_wbs=0): neither BRSF codec bit is claimed, no AT+BAC,
+// no +BCS, audio is always 8 kHz CVSD and can be copied between the two SCO links untouched -- byte for byte today's behaviour.
+// bt_hfp_wbs=1 (probe): the bits/AT+BAC/+BCS exchange runs on both legs so the logs show what each side offers, but this class always settles on
+// codec 1 (CVSD); nothing about the audio path changes. bt_hfp_wbs=2 (on): mSBC is actually selected (per leg) when both the phone and the vehicle
+// (and their local adapters, injected as plain bool flags -- no sockets live in this file) support it; CVSD otherwise. CallBridge.{h,cpp} does the
+// actual BT_VOICE_TRANSPARENT probing/socket work and asks CallCore what codec to use for each SCO link.
+// Still not claimed: 3-way calling, in-band ring tone (the vehicle plays its own ring).
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <deque>
@@ -36,6 +42,7 @@ inline std::vector<std::string> splitCsv(const std::string& s) {          // spl
 }
 inline std::string unquote(const std::string& s) { return s.size() >= 2 && s.front() == '"' && s.back() == '"' ? s.substr(1, s.size() - 2) : s; }
 inline int toInt(const std::string& s, int dflt = 0) { try { return std::stoi(s); } catch (...) { return dflt; } }
+inline bool isUnsignedInt(const std::string& s) { return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c) != 0; }); }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // toward the PHONE: we are the Hands-Free unit
@@ -50,12 +57,31 @@ public:
     std::function<void()> onRing;
     std::function<void(const std::string& name)> onNetworkName;                // +COPS operator
     std::function<void(const std::string& number, int type, int dir, int status)> onClcc;   // one +CLCC line (dir 0 = outgoing, 1 = incoming)
+    std::function<void(int codec)> onCodecSelected;                            // the AT+BCS exchange with the phone settled on this codec (1 CVSD, 2 mSBC)
 
     bool ready() const { return ready_; }
+    // wideband speech (bt_hfp_wbs): injected by the owner, no sockets here.
+    void setWbsMode(int mode) { wbs_mode_ = mode; }                             // 0 off, 1 probe (negotiate + log, stay on CVSD), 2 on
+    void setPhoneAdapterWbs(bool capable) { phone_adapter_wbs_ = capable; }     // the local adapter facing the phone can do transparent (mSBC) SCO
+    bool claimsCodecNeg() const { return wbs_mode_ >= 1 && phone_adapter_wbs_; }
+    int selectedCodec() const { return selected_codec_; }                      // 1 CVSD, 2 mSBC: what the phone-side SCO should use
+    // the vehicle leg's current mSBC capability (vehicle SLC up, vehicle listed 2 in its AT+BAC, vehicle adapter supports wideband): re-sends
+    // AT+BAC toward the phone when this changes so the phone is never offered mSBC the vehicle cannot take (HFP allows AT+BAC at any time).
+    void setVehicleCapability(bool can_msbc) {
+        if (vehicle_cap_known_ && vehicle_can_msbc_ == can_msbc) return;
+        vehicle_can_msbc_ = can_msbc; vehicle_cap_known_ = true;
+        if (!claimsCodecNeg()) return;
+        note(std::string("[Hfp] vehicle codec capability changed: mSBC ") + (can_msbc ? "available" : "not available") + " -> re-sending AT+BAC toward the phone");
+        sendBac();
+    }
     void start() {                                                              // phone side already connected: begin the SLC handshake
-        ready_ = false; script_ = {"AT+BRSF=36", "AT+CIND=?", "AT+CIND?", "AT+CMER=3,0,0,1", "AT+CLIP=1", "AT+CCWA=1", "AT+CMEE=1", "AT+COPS=3,0", "AT+COPS?"};
-        crit_ = 4;                                                              // the first four must succeed
-        step_ = 0; q_.clear(); busy_ = false; names_.clear(); sendNextScript();
+        ready_ = false;
+        int brsf = 36; if (claimsCodecNeg()) brsf |= 0x80;                      // bit 7: codec negotiation
+        script_ = {"AT+BRSF=" + std::to_string(brsf)};
+        if (claimsCodecNeg()) script_.push_back(bacString());                   // sent right after +BRSF, per HFP 4.11.1
+        for (const char* s : {"AT+CIND=?", "AT+CIND?", "AT+CMER=3,0,0,1", "AT+CLIP=1", "AT+CCWA=1", "AT+CMEE=1", "AT+COPS=3,0", "AT+COPS?"}) script_.push_back(s);
+        crit_ = claimsCodecNeg() ? 5 : 4;                                       // the first few must succeed
+        step_ = 0; q_.clear(); busy_ = false; names_.clear(); selected_codec_ = 1; bcs_wait_ok_ = false; sendNextScript();
     }
     void command(const std::string& c) { if (!ready_) { note("command '" + c + "' ignored: phone link not ready"); return; } q_.push_back(c); pump(); }
     void answer() { command("ATA"); }
@@ -74,6 +100,8 @@ private:
     void sendNextScript() { if (step_ < (int)script_.size()) { emit(script_[step_]); } }
     void pump() { if (busy_ || !ready_ || q_.empty()) return; std::string c = q_.front(); q_.pop_front(); emit(c); }
     void indicator(int idx1, int v) { if (idx1 >= 1 && idx1 <= (int)names_.size() && onIndicator) onIndicator(names_[idx1 - 1], v); }
+    std::string bacString() const { if (wbs_mode_ == 1) return "AT+BAC=1,2"; return vehicle_can_msbc_ ? "AT+BAC=1,2" : "AT+BAC=1"; }
+    void sendBac() { if (!ready_) return; q_.push_back(bacString()); pump(); }
     void done(bool ok) {                                                         // the outstanding command was answered
         busy_ = false;
         if (step_ < (int)script_.size()) {                                       // still in the handshake
@@ -88,10 +116,27 @@ private:
     void line(const std::string& l0) {
         const std::string l = trim(l0);
         note("<- phone: " + l);
+        if (l == "OK" && bcs_wait_ok_) {                                         // ack of our AT+BCS=<id> reply to the phone's +BCS offer
+            bcs_wait_ok_ = false; selected_codec_ = bcs_reply_id_;
+            note("[Hfp] codec selected (phone leg): " + std::string(selected_codec_ == 2 ? "mSBC" : "CVSD"));
+            if (onCodecSelected) onCodecSelected(selected_codec_);
+            return;
+        }
         if (l == "OK") { done(true); return; }
         if (l == "ERROR" || startsWith(l.c_str(), "+CME ERROR") || l == "NO CARRIER" || l == "BUSY" || l == "NO ANSWER") { done(false); return; }
         if (l == "RING") { if (onRing) onRing(); return; }
         if (startsWith(l.c_str(), "+BRSF:")) { ag_brsf_ = toInt(trim(l.substr(6))); return; }
+        if (startsWith(l.c_str(), "+BCS:")) {                                    // the phone (AG) proposes a codec before it opens call audio
+            int id = toInt(trim(l.substr(5)));
+            note("[Hfp] phone offered codec " + std::string(id == 2 ? "2 (mSBC)" : std::to_string(id)));
+            int reply = 1;
+            if (wbs_mode_ == 2 && id == 2 && claimsCodecNeg() && vehicle_can_msbc_) reply = 2;    // mode 2: only if the vehicle leg can take mSBC right now
+            // mode 1 (probe): always answer 1 so audio stays CVSD, but the offer above was still logged
+            bcs_reply_id_ = reply; bcs_wait_ok_ = true;
+            note("-> phone: AT+BCS=" + std::to_string(reply));
+            if (send) send("AT+BCS=" + std::to_string(reply) + "\r");
+            return;
+        }
         if (startsWith(l.c_str(), "+CIEV:")) { auto p = splitCsv(l.substr(6)); if (p.size() >= 2) indicator(toInt(p[0]), toInt(p[1])); return; }
         if (startsWith(l.c_str(), "+CLIP:") || startsWith(l.c_str(), "+CCWA:")) { auto p = splitCsv(l.substr(6)); if (!p.empty() && onClip) onClip(unquote(p[0]), p.size() > 1 ? toInt(p[1], 129) : 129); return; }
         if (startsWith(l.c_str(), "+COPS:")) { auto p = splitCsv(l.substr(6)); if (p.size() >= 3 && onNetworkName) onNetworkName(unquote(p[2])); return; }
@@ -110,6 +155,8 @@ private:
         }
     }
     std::string rx_, cur_; std::vector<std::string> script_, names_; std::deque<std::string> q_; int step_ = 0, crit_ = 4, ag_brsf_ = 0; bool busy_ = false, ready_ = false;
+    int wbs_mode_ = 0; bool phone_adapter_wbs_ = false, vehicle_can_msbc_ = false, vehicle_cap_known_ = false;
+    int selected_codec_ = 1; bool bcs_wait_ok_ = false; int bcs_reply_id_ = 1;
 };
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
@@ -127,23 +174,57 @@ public:
     std::function<void(char)> onDtmf;
     std::function<void(bool)> onVoice;
     std::function<void(const std::string&)> onOther;                // anything else worth knowing about (logged by the owner)
+    std::function<void()> onCapabilityChanged;                       // AT+BRSF or AT+BAC from the vehicle changed what it can do
+    std::function<void(int codec, bool timed_out)> onAudioCodecSelected;   // the +BCS exchange for an audio open settled (or timed out) on this codec
 
     AgIndicators ind;                                                // current state, read by AT+CIND?
     std::string operatorName = "AA-Bridge", ownNumber, number; int numberType = 129;   // number/numberType = current caller id
     std::string manufacturer = "Android", model = "Android Phone", revision = "1.0";  // AT+CGMI/CGMM/CGMR (Sync 4 asks)
-    static constexpr int kBrsf = 0x60;                               // reject call (5) + enhanced call status (6)
+    static constexpr int kBrsfBase = 0x60;                           // reject call (5) + enhanced call status (6)
 
     void feed(const char* d, size_t n) { for (auto& l : takeLines(rx_, d, n)) line(l); }
     bool ready() const { return events_ && slc_; }
     bool clipEnabled() const { return clip_; }
     int hfFeatures() const { return hf_brsf_; }
+    // wideband speech (bt_hfp_wbs): injected by the owner, no sockets here.
+    void setWbsMode(int mode) { wbs_mode_ = mode; }
+    void setAdapterWbs(bool capable) { adapter_wbs_ = capable; }       // the local adapter facing the vehicle can do transparent (mSBC) SCO
+    bool claimsCodecNeg() const { return wbs_mode_ >= 1 && adapter_wbs_; }
+    int brsf() const { return kBrsfBase | (claimsCodecNeg() ? 0x200 : 0); }   // bit 9: codec negotiation
+    std::vector<int> hfCodecs() const { return hf_codecs_; }           // what the vehicle listed in its last AT+BAC
+    int selectedCodec() const { return selected_codec_; }              // 1 CVSD, 2 mSBC: what the vehicle-side SCO should use
 
     void setIndicator(const std::string& name, int v) {
         int* p = ptr(name); if (!p) return; if (*p == v) return; *p = v;
         if (events_) { const int idx = indexOf(name); if (idx > 0) resp("+CIEV: " + std::to_string(idx) + "," + std::to_string(v)); }
     }
     void sendRing() { resp("RING"); if (clip_ && !number.empty()) resp("+CLIP: \"" + number + "\"," + std::to_string(numberType)); }
-    void reset() { slc_ = false; events_ = false; clip_ = false; rx_.clear(); }
+    void reset() { slc_ = false; events_ = false; clip_ = false; rx_.clear(); hf_codecs_.clear(); bcs_pending_ = false; selected_codec_ = 1; }
+
+    // Call this right before opening call audio toward the vehicle. wantMsbc: whether the owner wants mSBC on this leg (already decided elsewhere,
+    // e.g. the phone leg's own selected codec in mode 2; always false in mode 0/1). Returns true if a +BCS/AT+BCS exchange is now pending (call
+    // tick() regularly until onAudioCodecSelected fires or the timeout below elapses); false if the codec was decided immediately (selectedCodec()).
+    bool beginAudioOpen(bool wantMsbc, int64_t now_ms, int timeout_ms = 2000) {
+        bcs_want_msbc_ = wantMsbc; bcs_timeout_ms_ = timeout_ms; last_now_ = now_ms;
+        if (!claimsCodecNeg() || !(hf_brsf_ & 0x80)) {                 // codec negotiation needs BOTH sides to claim it (HFP 4.11): else CVSD directly
+            bcs_pending_ = false; selected_codec_ = 1;
+            if (onAudioCodecSelected) onAudioCodecSelected(1, false);
+            return false;
+        }
+        const int id = chooseBcsId();
+        bcs_pending_id_ = id; bcs_pending_ = true; bcs_pending_deadline_ = now_ms + timeout_ms;
+        resp("+BCS: " + std::to_string(id));
+        note(std::string("[Hfp] opening audio: offering codec ") + (id == 2 ? "2 (mSBC)" : "1 (CVSD)") + " to the vehicle");
+        return true;
+    }
+    void tick(int64_t now_ms) {                                        // call regularly (e.g. every 100 ms) while a +BCS exchange may be pending
+        last_now_ = now_ms;
+        if (bcs_pending_ && now_ms >= bcs_pending_deadline_) {
+            bcs_pending_ = false; selected_codec_ = 1;
+            note("[Hfp] vehicle did not answer +BCS within " + std::to_string(bcs_timeout_ms_) + " ms: falling back to CVSD");
+            if (onAudioCodecSelected) onAudioCodecSelected(1, true);
+        }
+    }
 
 private:
     void note(const std::string& s) { if (log) log(s); }
@@ -154,6 +235,7 @@ private:
     int* ptr(const std::string& n) { if (n == "service") return &ind.service; if (n == "call") return &ind.call; if (n == "callsetup") return &ind.callsetup; if (n == "callheld") return &ind.callheld;
         if (n == "signal") return &ind.signal; if (n == "roam") return &ind.roam; if (n == "battchg") return &ind.battchg; return nullptr; }
     static int indexOf(const std::string& n) { static const char* o[] = {"service", "call", "callsetup", "callheld", "signal", "roam", "battchg"}; for (int i = 0; i < 7; ++i) if (n == o[i]) return i + 1; return 0; }
+    int chooseBcsId() const { return (bcs_want_msbc_ && std::find(hf_codecs_.begin(), hf_codecs_.end(), 2) != hf_codecs_.end()) ? 2 : 1; }
     void clcc() {
         // synthesize the one call we know about from the indicators
         const char* dir = ind.callsetup == 1 ? "1" : "0"; int st = -1;
@@ -165,7 +247,38 @@ private:
         note("<- vehicle: " + l);
         if (!startsWith(l.c_str(), "AT") && !startsWith(l.c_str(), "at")) { note("ignoring non-AT line"); return; }
         std::string u; for (char c : l) u += (char)toupper((unsigned char)c);
-        if (startsWith(u.c_str(), "AT+BRSF=")) { hf_brsf_ = toInt(u.substr(8)); resp("+BRSF: " + std::to_string(kBrsf)); ok(); return; }
+        if (startsWith(u.c_str(), "AT+BRSF=")) { hf_brsf_ = toInt(u.substr(8)); resp("+BRSF: " + std::to_string(brsf())); ok(); if (onCapabilityChanged) onCapabilityChanged(); return; }
+        if (startsWith(u.c_str(), "AT+BAC=")) {                        // the vehicle lists the codecs it can take (HFP 4.11.1), any time
+            const std::string body = trim(u.substr(7));
+            std::vector<int> list; bool bad = body.empty();
+            for (auto& tok : splitCsv(body)) { if (!isUnsignedInt(tok)) { bad = true; break; } list.push_back(toInt(tok)); }
+            if (bad || list.empty()) { note("[Hfp] vehicle sent a malformed AT+BAC: '" + body + "'"); err(); return; }
+            hf_codecs_ = list;
+            note("[Hfp] vehicle lists codecs: " + body);
+            ok();
+            if (bcs_pending_) {                                        // AT+BAC after we already sent +BCS: restart the selection (HFP 4.11.2)
+                const int id = chooseBcsId();
+                bcs_pending_id_ = id; bcs_pending_deadline_ = last_now_ + bcs_timeout_ms_;
+                resp("+BCS: " + std::to_string(id));
+                note("[Hfp] AT+BAC changed while codec selection was pending: restarting with +BCS:" + std::to_string(id));
+            }
+            if (onCapabilityChanged) onCapabilityChanged();
+            return;
+        }
+        if (startsWith(u.c_str(), "AT+BCS=")) {                        // the vehicle's reply to our +BCS offer
+            const int id = toInt(u.substr(7));
+            if (!bcs_pending_) { ok(); return; }                       // unsolicited / stale: harmless
+            if (id == bcs_pending_id_) {
+                bcs_pending_ = false; selected_codec_ = id; ok();
+                note("[Hfp] codec selected (vehicle leg): " + std::string(id == 2 ? "mSBC" : "CVSD"));
+                if (onAudioCodecSelected) onAudioCodecSelected(id, false);
+            } else {
+                bcs_pending_ = false; selected_codec_ = 1; err();
+                note("[Hfp] vehicle answered AT+BCS with id " + std::to_string(id) + " (expected " + std::to_string(bcs_pending_id_) + "): falling back to CVSD");
+                if (onAudioCodecSelected) onAudioCodecSelected(1, false);
+            }
+            return;
+        }
         if (u == "AT+CIND=?") { resp("+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0,3)),(\"callheld\",(0,2)),(\"signal\",(0,5)),(\"roam\",(0,1)),(\"battchg\",(0,5))"); ok(); return; }
         if (u == "AT+CIND?") { resp("+CIND: " + std::to_string(ind.service) + "," + std::to_string(ind.call) + "," + std::to_string(ind.callsetup) + "," + std::to_string(ind.callheld) + ","
                                 + std::to_string(ind.signal) + "," + std::to_string(ind.roam) + "," + std::to_string(ind.battchg)); ok(); return; }
@@ -192,9 +305,11 @@ private:
         if (startsWith(u.c_str(), "AT+VTS=")) { std::string t = trim(u.substr(7)); ok(); if (!t.empty() && onDtmf) onDtmf(t[0]); return; }
         if (startsWith(u.c_str(), "AT+BVRA=")) { ok(); if (onVoice) onVoice(toInt(u.substr(8)) == 1); return; }
         if (onOther) onOther(l);
-        err();                                                                         // unknown (Apple XAPL / IPHONEACCEV / codec commands ...): refuse politely
+        err();                                                                         // unknown (Apple XAPL / IPHONEACCEV ...): refuse politely
     }
     std::string rx_; bool slc_ = false, events_ = false, clip_ = false; int hf_brsf_ = 0;
+    int wbs_mode_ = 0; bool adapter_wbs_ = false; std::vector<int> hf_codecs_;
+    int selected_codec_ = 1; bool bcs_pending_ = false, bcs_want_msbc_ = false; int bcs_pending_id_ = 1, bcs_timeout_ms_ = 2000; int64_t bcs_pending_deadline_ = 0, last_now_ = 0;
 };
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
@@ -229,17 +344,33 @@ public:
         vehicle.onDtmf = [this](char c) { phone.dtmf(c); };
         vehicle.onVoice = [this](bool on) { phone.voice(on); };
     }
-    // called regularly (~every 100 ms) with a monotonic millisecond clock: repeats RING (+CLIP) like a real phone while a call is incoming
+    // called regularly (~every 100 ms) with a monotonic millisecond clock: repeats RING (+CLIP) like a real phone while a call is incoming,
+    // and lets the vehicle leg time out a pending +BCS codec exchange.
     void tick(int64_t now_ms) {
         if (ringing_ && vehicle.ready() && now_ms >= next_ring_ms_) { vehicle.sendRing(); next_ring_ms_ = now_ms + 2500; }
+        vehicle.tick(now_ms);
     }
     void phoneDown() {                                      // phone link lost: the vehicle must not show a stale call
         phone.onIndicator("service", 0); phone.onIndicator("call", 0); phone.onIndicator("callsetup", 0); phone.onIndicator("callheld", 0); phone.onIndicator("signal", 0);
     }
     bool audioWanted() const { return audio_; }
+    // Wideband speech (bt_hfp_wbs): call once the local adapters' transparent-SCO capability is known (a start-up probe; CallBridge does the
+    // actual socket work). Wires the vehicle leg's capability (SLC up, claims codec negotiation, listed codec 2) into the phone leg's AT+BAC.
+    void configureWbs(int mode, bool phone_adapter_wbs, bool vehicle_adapter_wbs) {
+        wbs_mode_ = mode;
+        phone.setWbsMode(mode); phone.setPhoneAdapterWbs(phone_adapter_wbs);
+        vehicle.setWbsMode(mode); vehicle.setAdapterWbs(vehicle_adapter_wbs);
+        vehicle.onCapabilityChanged = [this]() { updateVehicleCapability(); };
+        updateVehicleCapability();
+    }
+    // whether the vehicle leg can take mSBC right now (SLC up, claims codec negotiation, listed codec 2 in its AT+BAC)
+    bool vehicleCanMsbc() const { if (!vehicle.claimsCodecNeg() || !(vehicle.hfFeatures() & 0x80)) return false; const auto codecs = vehicle.hfCodecs(); return std::find(codecs.begin(), codecs.end(), 2) != codecs.end(); }
+    // what to ask the vehicle leg for when opening its SCO: true only in mode 2, when the phone leg already settled on mSBC and the vehicle can take it
+    bool wantVehicleMsbc() const { return wbs_mode_ == 2 && phone.selectedCodec() == 2 && vehicleCanMsbc(); }
 private:
     void note(const std::string& s) { if (log) log(s); }
-    bool ringing_ = false, audio_ = false, clcc_asked_ = false; int64_t next_ring_ms_ = 0;
+    void updateVehicleCapability() { phone.setVehicleCapability(vehicleCanMsbc()); }
+    bool ringing_ = false, audio_ = false, clcc_asked_ = false; int64_t next_ring_ms_ = 0; int wbs_mode_ = 0;
 };
 
 }  // namespace hfp

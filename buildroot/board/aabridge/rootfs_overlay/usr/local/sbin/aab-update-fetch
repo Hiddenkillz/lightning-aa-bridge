@@ -1,0 +1,83 @@
+#!/bin/sh
+# When a network is up (home link while parked), fetch a newer bundle from the owner's server and STAGE it (no restart: Debug-page button).
+# Config: /etc/aa-bridge/update.conf  with  url=http://host:port/aa-bridge-latest.swu   (next to it: aa-bridge-latest.version)
+# Status: /run/aab-update-status, one line, re-read by UiController for the Debug page SOFTWARE row (see UiController::parseUpdateStatus):
+#   idle EPOCHSECONDS | checking | downloading BYTES_SO_FAR TOTAL_BYTES VERSION | installing VERSION | staged VERSION | failed SHORT_REASON
+# POWER LOSS at any point is fine (the vehicle cuts the Pi's power whenever it feels like it):
+#   - the partial download lives on the ext4 data partition and is RESUMED next time (wget -c); it is only discarded when the server offers a
+#     different version (update.swu.version remembers which one it belongs to) or when it is larger than the server's copy
+#   - a complete file is only installed once its size matches the server's; swupdate verifies the signature before writing anything
+#   - swupdate writes the INACTIVE slot; autoboot.txt is only touched by aab-update after a successful install (and then atomically)
+#   - a power cut during the install leaves a complete .swu behind: the next run installs it again (no re-download)
+STATUS=/run/aab-update-status
+status() { echo "$*" > "$STATUS.tmp" 2>/dev/null && mv -f "$STATUS.tmp" "$STATUS" 2>/dev/null; }
+now() { date +%s; }
+
+CONF=/etc/aa-bridge/update.conf
+[ -f "$CONF" ] || { status "idle $(now)"; exit 0; }
+URL=$(sed -n 's/^url=//p' "$CONF")
+[ -n "$URL" ] || { status "idle $(now)"; exit 0; }
+
+status "checking"
+CUR=$(cat /etc/aa-bridge-build)
+REMOTE=$(wget -q -T 5 -O - "${URL%/*}/aa-bridge-latest.version" 2>/dev/null)
+if [ -z "$REMOTE" ] || [ "$REMOTE" = "$CUR" ]; then status "idle $(now)"; exit 0; fi
+STAGED=$(cat /etc/aa-bridge/update-staged 2>/dev/null)
+if [ "$REMOTE" = "$STAGED" ]; then status "staged $REMOTE"; exit 0; fi   # already staged, waiting for the Debug-page button
+
+# one fetch at a time
+exec 9>/run/aab-update-fetch.lock
+if ! flock -n 9; then status "idle $(now)"; exit 0; fi
+
+# the bundle is ~270 MB: it goes on the data partition (/var/lib/aa-bridge = /data/lib), never on the 64 MB /run tmpfs
+DIR=/var/lib/aa-bridge; SWU=$DIR/update.swu; mkdir -p "$DIR"
+# a partial/complete file from an earlier run is kept only if it is the same version
+if [ -f "$SWU" ] && [ "$(cat "$SWU.version" 2>/dev/null)" != "$REMOTE" ]; then echo "aab-update-fetch: discarding a download of another version"; rm -f "$SWU" "$SWU.version"; fi
+echo "$REMOTE" > "$SWU.version"
+
+# total size (a server that does not answer --spider, or omits Content-Length, leaves the total at 0: then completeness is left to the signature check)
+TOTAL=$(wget --spider -S "$URL" 2>&1 | grep -i content-length | tail -n1 | sed 's/[^0-9]//g')
+case "$TOTAL" in ''|*[!0-9]*) TOTAL=0 ;; esac
+HAVE=$(stat -c %s "$SWU" 2>/dev/null); case "$HAVE" in ''|*[!0-9]*) HAVE=0 ;; esac
+if [ "$TOTAL" -gt 0 ] && [ "$HAVE" -gt "$TOTAL" ]; then rm -f "$SWU"; HAVE=0; fi     # larger than the server's copy: not ours, start over
+
+if [ "$TOTAL" -eq 0 ] || [ "$HAVE" -lt "$TOTAL" ]; then
+    FREE_KB=$(df -Pk "$DIR" | awk 'NR==2{print $4}')
+    if [ "${FREE_KB:-0}" -le 600000 ]; then
+        echo "aab-update-fetch: only ${FREE_KB} kB free in $DIR: not downloading"
+        status "failed low disk space"
+        exit 1
+    fi
+    echo "aab-update-fetch: $CUR -> $REMOTE available, downloading to $SWU (have $HAVE of $TOTAL)"
+    status "downloading $HAVE $TOTAL $REMOTE"
+    # -c resumes; ~3 MB/s: the same radio carries the phone's video, a full-speed pull starves it. Backgrounded so the size can be polled for the status file.
+    wget -q -c -T 120 --limit-rate=3m -O "$SWU" "$URL" &
+    WPID=$!
+    while kill -0 "$WPID" 2>/dev/null; do
+        SZ=$(stat -c %s "$SWU" 2>/dev/null)
+        case "$SZ" in ''|*[!0-9]*) SZ=0 ;; esac
+        status "downloading $SZ $TOTAL $REMOTE"
+        sleep 2
+    done
+    wait "$WPID"; RC=$?
+    sync
+    HAVE=$(stat -c %s "$SWU" 2>/dev/null); case "$HAVE" in ''|*[!0-9]*) HAVE=0 ;; esac
+    if [ "$RC" -ne 0 ] || [ "$HAVE" -eq 0 ] || { [ "$TOTAL" -gt 0 ] && [ "$HAVE" -lt "$TOTAL" ]; }; then
+        echo "aab-update-fetch: download interrupted at $HAVE of $TOTAL bytes (kept: resumes next time)"
+        status "downloading $HAVE $TOTAL $REMOTE"
+        exit 1
+    fi
+fi
+
+status "installing $REMOTE"
+if /usr/local/sbin/aab-update "$SWU" "$REMOTE"; then
+    rm -f "$SWU" "$SWU.version"; sync
+    status "staged $REMOTE"
+    exit 0
+fi
+rc=$?
+echo "aab-update-fetch: stage failed (bundle kept for one retry)"
+if [ -f "$SWU.failed" ]; then rm -f "$SWU" "$SWU.version" "$SWU.failed"; else touch "$SWU.failed"; fi   # a second failure discards it (corrupt download)
+sync
+status "failed stage error"
+exit $rc

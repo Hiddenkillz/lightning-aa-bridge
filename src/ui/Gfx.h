@@ -1,6 +1,6 @@
 #pragma once
 // Tiny software 2D renderer for the on-screen UI: RGBA8 (straight alpha) canvas,
-// anti-aliased rounded rectangles / triangles, TrueType text (stb_truetype, font
+// anti-aliased rounded rectangles / triangles, TrueType text (stb_truetype, fonts
 // embedded in the binary). No external dependencies, deterministic, host-testable.
 #include <cstdint>
 #include <string>
@@ -24,6 +24,7 @@ public:
     void clear() { std::fill(px_.begin(), px_.end(), 0); }
 
     void fillRoundRect(const Rect& r, double radius, Color c);
+    void fillRoundRect4(const Rect& r, double tl, double tr, double br, double bl, Color c);   // one radius per corner (segmented controls)
     void strokeRoundRect(const Rect& r, double radius, double thickness, Color c);
     void fillTriangle(double x0, double y0, double x1, double y1, double x2, double y2, Color c);
     void line(double x0, double y0, double x1, double y1, double thickness, Color c);      // anti-aliased round-capped line
@@ -36,10 +37,10 @@ public:
     // Draw an alpha mask (mw x mh, 0..255) scaled into dst (bilinear), tinted with c. Used for the icon set.
     void drawMask(const uint8_t* mask, int mw, int mh, const Rect& dst, Color c);
 
-    // Text: px = glyph height in pixels. y is the vertical centre of the line.
-    int textWidth(const std::string& utf8, int px) const;
-    void text(int x, int cy, const std::string& utf8, int px, Color c);
-    void textCentered(const Rect& r, const std::string& utf8, int px, Color c);
+    // Text (Lato): px = font size (em, as CSS font-size). cy is the vertical centre of the capitals. bold picks Lato Bold (default Regular).
+    int textWidth(const std::string& utf8, int px, bool bold = false) const;
+    void text(int x, int cy, const std::string& utf8, int px, Color c, bool bold = false);
+    void textCentered(const Rect& r, const std::string& utf8, int px, Color c, bool bold = false);
 
     void blendPixel(int x, int y, Color c, double coverage);
 

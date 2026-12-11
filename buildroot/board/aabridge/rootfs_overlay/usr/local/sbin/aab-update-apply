@@ -1,0 +1,9 @@
+#!/bin/sh
+# The Debug-page button: restart ONCE into the staged slot (Raspberry Pi "tryboot"). Only runs when aab-update has staged something.
+# The firmware reads the "tryboot" argument from the restart request and boots the [tryboot] partition exactly once; aab-update-commit
+# makes it permanent after a healthy run, otherwise the next power-on is the old slot again.
+[ -f /etc/aa-bridge/update-staged ] || { echo "aab-update-apply: nothing staged"; exit 1; }
+echo "aab-update-apply: restarting into the staged build $(cat /etc/aa-bridge/update-staged)"
+rm -f /etc/aa-bridge/update-staged
+sync
+exec systemctl reboot --reboot-argument="0 tryboot"

@@ -42,7 +42,7 @@ int main() {
         NavRelay p; std::vector<Got> tt; std::vector<bool> states;
         p.setTruckSend([&](uint16_t id, const std::string& b) { tt.push_back({id, b}); });
         p.setPrecondStateCallback([&](bool on) { states.push_back(on); });
-        NavRelay::PrecondCfg pc; pc.power_w = 325000; pc.eta_min = 15; pc.tz_min = -300; pc.period_s = 1; pc.name = "Battery preconditioning";
+        NavRelay::PrecondCfg pc; pc.power_w = 325000; pc.eta_min = 15; pc.tz_min = 0; pc.period_s = 1; pc.name = "Battery preconditioning";
         p.setPrecondition(true, pc);
         CHK(tt.size() == 2 && tt[0].id == 0x8003 && tt[0].body == std::string("\x08\x01", 2) && tt[1].id == 0x8006, "ON: NavigationStatus ACTIVE then a NavigationState");
         // decode: field 2 (destination) -> field 1 name, field 2 block {1: eta, 2: 325000, 3: -1}
@@ -52,8 +52,8 @@ int main() {
         const size_t bp = st.find("\x10\x88\xeb\x13\x18\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01");
         CHK(bp != std::string::npos, "...and the charging-stop block: power 325000 W and -1, exactly as Google Maps sends it");
         { size_t i = bp; while (i > 0 && (uint8_t)st[i - 1] != 0x08) --i; uint64_t eta = 0; int sh = 0; for (size_t k = i; k < bp; ++k) { eta |= (uint64_t)((uint8_t)st[k] & 0x7f) << sh; sh += 7; }
-          const std::time_t now = std::time(nullptr) - 300 * 60 + 15 * 60; const long want = (long)(now % 86400);
-          CHK(std::labs((long)eta - want) <= 2 || std::labs((long)eta - want) >= 86398, "...ETA = local now + 15 min as seconds of day"); }
+          const std::time_t now = std::time(nullptr) + 15 * 60; const long want = (long)(now % 86400);
+          CHK(std::labs((long)eta - want) <= 2 || std::labs((long)eta - want) >= 86398, "...ETA = local now (UTC, tz 0) + 15 min as seconds of day"); }
         std::this_thread::sleep_for(std::chrono::milliseconds(1300));
         CHK(tt.size() >= 3 && tt.back().id == 0x8006, "re-sent periodically while on");
         const size_t n_before = tt.size();
@@ -68,17 +68,22 @@ int main() {
         p.stopPrecond();
         NavRelay r2; std::vector<Got> t3; r2.setTruckSend([&](uint16_t id, const std::string& b) { t3.push_back({id, b}); });
         NavRelay::PrecondCfg rc = pc; rc.mode = "replay"; rc.period_s = 1; r2.setPrecondition(true, rc);
-        CHK(t3.size() == 3 && t3[0].id == 0x8003 && t3[1].id == 0x8006 && t3[1].body.size() == 69 && t3[2].id == 0x8007 && t3[2].body.size() == 36, "replay: ACTIVE, Maps' plain state (69 B) and position (36 B)");
+        CHK(t3.size() == 3 && t3[0].id == 0x8003 && t3[1].id == 0x8006 && t3[1].body.size() == 62 && t3[2].id == 0x8007 && t3[2].body == NavRelay::unhex(NavRelay::kReplayPosition) && t3[2].body.size() == 36, "replay: ACTIVE, the plain state (62 B) and the synthetic position (36 B)");
         std::this_thread::sleep_for(std::chrono::milliseconds(3300));
-        bool charger = false; for (auto& g : t3) if (g.id == 0x8006 && g.body.size() == 90 && g.body.find("\x10\x88\xeb\x13\x18", 0) != std::string::npos) charger = true;
-        CHK(charger, "replay: from the 4th cycle the state carries the captured charging stop (90 B, 325000 W)");
-        // the parts builder reproduces the capture's structure and sizes with the default variants (69 / 90 bytes)
-        CHK(NavRelay::replayState(rc, false).size() == 69, "builder: plain state == 69 bytes like the capture");
-        CHK(NavRelay::replayState(rc, true).size() == 90, "builder: charger state == 90 bytes like the capture");
-        { NavRelay::PrecondCfg v = rc; v.replay_steps = false; const std::string s = NavRelay::replayState(v, true); CHK(s.size() == 42 && (uint8_t)s[0] == 0x12, "variant: no steps -> only the destination"); }
+        bool charger = false; for (auto& g : t3) if (g.id == 0x8006 && g.body.size() == 81 && g.body.find("\x10\x88\xeb\x13\x18", 0) != std::string::npos) charger = true;
+        CHK(charger, "replay: from the 4th cycle the state carries the charging stop (81 B, 325000 W)");
+        // the parts builder: Maps' field layout with the synthetic default texts (62 / 81 bytes)
+        CHK(NavRelay::replayState(rc, false).size() == 62, "builder: plain state == 62 bytes");
+        CHK(NavRelay::replayState(rc, true).size() == 81, "builder: charger state == 81 bytes");
+        CHK(NavRelay::replayState(rc, true).find("toward Main St") != std::string::npos && NavRelay::replayState(rc, true).find("Charging station") != std::string::npos, "builder: neutral default road / destination");
+        { NavRelay::PrecondCfg v = rc; v.replay_steps = false; const std::string s = NavRelay::replayState(v, true); CHK(s.size() == 39 && (uint8_t)s[0] == 0x12, "variant: no steps -> only the destination"); }
         { NavRelay::PrecondCfg v = rc; v.replay_name = "Battery preconditioning"; CHK(NavRelay::replayState(v, true).find("Battery preconditioning") != std::string::npos, "variant: renamed destination"); }
-        { NavRelay::PrecondCfg v = rc; v.replay_field3 = false; CHK(NavRelay::replayState(v, true).size() == 90 - 11, "variant: no field 3 drops the 11-byte -1"); }
-        { NavRelay::PrecondCfg v = rc; v.replay_field1 = 1; CHK(NavRelay::replayState(v, true).size() == 88, "variant: field1=1 (1-byte varint)"); }
+        { NavRelay::PrecondCfg v = rc; v.replay_field3 = false; CHK(NavRelay::replayState(v, true).size() == 81 - 11, "variant: no field 3 drops the 11-byte -1"); }
+        { NavRelay::PrecondCfg v = rc; v.replay_field1 = 100000; CHK(NavRelay::replayState(v, true).size() == 83, "variant: field1=100000 (3-byte varint)"); }
+        { NavRelay r3; std::vector<Got> t4; r3.setTruckSend([&](uint16_t id, const std::string& b) { t4.push_back({id, b}); });
+          NavRelay::PrecondCfg v = rc; v.replay_pos_hex = "0a00"; r3.setPrecondition(true, v);
+          CHK(t4.size() == 3 && t4[2].id == 0x8007 && t4[2].body == std::string("\x0a\x00", 2), "variant: position bytes from config (precond_replay_pos_hex)");
+          r3.setPrecondition(false, v); r3.stopPrecond(); }
         r2.setPrecondition(false, rc); r2.stopPrecond();
     }
     std::cout << (fails ? "NAVRELAY TEST FAILED" : "NAVRELAY TEST PASSED") << std::endl; return fails ? 1 : 0;

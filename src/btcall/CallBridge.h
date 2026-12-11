@@ -1,7 +1,8 @@
 #pragma once
 // Bluetooth call bridge: the phone's hands-free call (control + audio) is relayed to the vehicle through a second Bluetooth adapter (a USB dongle).
 //   phone (hci onboard) <-RFCOMM HFP-> HfClient ... CallCore ... AgServer <-RFCOMM HFP-> vehicle (hci dongle)
-//   phone <-SCO-> [pump] <-SCO-> vehicle      (8 kHz CVSD, copied untouched)
+//   phone <-SCO-> [pump] <-SCO-> vehicle      (8 kHz CVSD by default; mSBC wideband speech (HD calling) per leg when bt_hfp_wbs allows it and both
+//                                              ends of that leg agree -- see Hfp.h; the pump always copies packets untouched either way)
 // BtBootstrap owns BlueZ (profile registration, adapters); it hands the accepted RFCOMM fds here. Nothing in this class talks D-Bus.
 #include <memory>
 #include "AaCall.h"

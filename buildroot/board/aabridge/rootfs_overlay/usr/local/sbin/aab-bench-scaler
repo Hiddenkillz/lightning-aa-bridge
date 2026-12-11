@@ -1,0 +1,20 @@
+#!/bin/sh
+# aab-bench-scaler: measure, ON THIS PI, what each way of putting the camera into the Split pane costs the mixer (observed in a field-test build: the
+# cropped-and-scaled camera cost 4-9 s of lag). Synthetic sources, no camera/phone needed; run over SSH while parked (it competes with the
+# running bridge for CPU, so compare the numbers with each other, not with the bridge's own lag figures). ~20 s per variant.
+# Usage: aab-bench-scaler [frames]   (default 300). Output: one line per variant with wall time and effective fps.
+N=${1:-300}
+SRC="videotestsrc num-buffers=$N pattern=smpte is-live=false ! video/x-raw,format=I420,width=1280,height=720,framerate=30/1"
+PH="videotestsrc num-buffers=$N pattern=ball is-live=false ! video/x-raw,format=I420,width=1042,height=1080,framerate=30/1"
+OUT="video/x-raw,width=1042,height=1080 ! fakesink sync=false"
+run() { name=$1; shift; s=$(date +%s%N); gst-launch-1.0 -q "$@" >/dev/null 2>&1; rc=$?; e=$(date +%s%N); ms=$(( (e - s) / 1000000 )); fps=$(( ms > 0 ? N * 1000 / ms : 0 )); printf '%-40s rc=%d %6d ms  %4d fps\n' "$name" "$rc" "$ms" "$fps"; }
+echo "frames=$N  (loadavg now: $(cut -d' ' -f1-3 /proc/loadavg))"
+run "phone only (baseline)"                  $PH ! mix.sink_0 compositor name=mix ! $OUT
+run "a) fit 636x358 no crop (old split)"     $SRC ! mix.sink_1 $PH ! mix.sink_0 compositor name=mix sink_1::xpos=0 sink_1::ypos=722 sink_1::width=636 sink_1::height=358 ! $OUT
+run "b) crop t140 b148 -> 1042x358 (27d)"    $SRC ! videocrop top=140 bottom=148 ! mix.sink_1 $PH ! mix.sink_0 compositor name=mix sink_1::xpos=0 sink_1::ypos=722 sink_1::width=1042 sink_1::height=358 ! $OUT
+run "c) no crop 1042x586, overflow hidden"   $SRC ! mix.sink_1 $PH ! mix.sink_0 compositor name=mix sink_0::zorder=1 sink_1::zorder=0 sink_1::xpos=0 sink_1::ypos=608 sink_1::width=1042 sink_1::height=586 ! $OUT
+run "d) b + linear resampler"                $SRC ! videocrop top=140 bottom=148 ! mix.sink_1 $PH ! mix.sink_0 compositor name=mix sink_1::xpos=0 sink_1::ypos=722 sink_1::width=1042 sink_1::height=358 "sink_1::converter-config=GstVideoConverter,GstVideoConverter.resampler-method=1" ! $OUT
+run "e) b + nearest resampler"               $SRC ! videocrop top=140 bottom=148 ! mix.sink_1 $PH ! mix.sink_0 compositor name=mix sink_1::xpos=0 sink_1::ypos=722 sink_1::width=1042 sink_1::height=358 "sink_1::converter-config=GstVideoConverter,GstVideoConverter.resampler-method=0" ! $OUT
+run "f) crop + videoscale in branch, blit"   $SRC ! videocrop top=140 bottom=148 ! videoscale ! video/x-raw,width=1042,height=358 ! mix.sink_1 $PH ! mix.sink_0 compositor name=mix sink_1::xpos=0 sink_1::ypos=722 ! $OUT
+run "g) videoscale 1042x586 then crop, blit" $SRC ! videoscale ! video/x-raw,width=1042,height=586 ! videocrop top=114 bottom=114 ! mix.sink_1 $PH ! mix.sink_0 compositor name=mix sink_1::xpos=0 sink_1::ypos=722 ! $OUT
+run "h) PiP 450x252 no crop (known good)"    $SRC ! mix.sink_1 $PH ! mix.sink_0 compositor name=mix sink_1::xpos=500 sink_1::ypos=800 sink_1::width=450 sink_1::height=252 ! $OUT

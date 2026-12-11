@@ -33,9 +33,46 @@ int64_t UiController::nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Pure text -> (label, hint) for the Debug SOFTWARE row. See aab-update-fetch for the writer side.
+void UiController::parseUpdateStatus(const std::string& line, int64_t now_s, std::string& label, std::string& hint) {
+    label.clear(); hint.clear();
+    std::istringstream is(line);
+    std::string phase; is >> phase;
+    if (phase == "idle") {
+        label = "Up to date";
+        int64_t epoch = -1; if (is >> epoch && epoch > 0) { int64_t age = std::max<int64_t>(0, now_s - epoch); hint = "Checked " + std::to_string(age) + " s ago"; }
+        else hint = "Not checked yet";
+    } else if (phase == "checking") {
+        label = "Checking for updates...";
+    } else if (phase == "downloading") {
+        long long bytes = 0, total = 0; std::string version;
+        is >> bytes >> total; std::getline(is, version);
+        while (!version.empty() && version.front() == ' ') version.erase(version.begin());
+        if (bytes < 0) bytes = 0; if (total < 0) total = 0;
+        const int pct = total > 0 ? (int)std::clamp((long long)(bytes * 100 / total), 0LL, 100LL) : 0;
+        label = "Downloading " + std::to_string(pct) + " %";
+        const long long mbDone = bytes / 1000000, mbTotal = total / 1000000;
+        hint = std::to_string(mbDone) + " of " + std::to_string(mbTotal) + " MB" + (version.empty() ? "" : " - " + version);
+    } else if (phase == "installing") {
+        std::string version; is >> version;
+        label = "Installing " + version + "...";
+        hint = "Writing the other slot";
+    } else if (phase == "staged") {
+        std::string version; is >> version;
+        label = "Ready: " + version;
+        hint = "Restart into it below (two taps)";
+    } else if (phase == "failed") {
+        label = "Update failed";
+        std::string reason; std::getline(is, reason);
+        while (!reason.empty() && reason.front() == ' ') reason.erase(reason.begin());
+        hint = reason;
+    }
+    // anything else (empty / garbage): label/hint stay empty, Menu shows its own default ("Up to date" / "Not checked yet")
+}
+
 UiController::UiController(const Config& cfg, std::shared_ptr<Compositor> comp)
     : cfg_(cfg), comp_(std::move(comp)), menu_(cfg.video_width, cfg.video_height), canvas_(cfg.video_width, cfg.video_height) {
-    camCropAlign() = cfg_.cam_crop_align;
+    camCropAlign() = cfg_.cam_crop_align; splitCover() = cfg_.split_cover;
     { std::ifstream b("/etc/aa-bridge-build"); std::getline(b, build_tag_); while (!build_tag_.empty() && (build_tag_.back() == '\n' || build_tag_.back() == '\r' || build_tag_.back() == ' ')) build_tag_.pop_back(); }
     loadPrefs(cfg_.prefs_path, prefs_);
     mode_ = prev_mode_ = prefs_.start_last ? prefs_.last_mode : prefs_.start_mode;
@@ -147,20 +184,24 @@ void UiController::setPhoneSensorSink(std::function<void(int, bool)> sink) {
     sensor_sink_ = std::move(sink); sent_driving_ = sent_night_ = -1;
     evalSensorsLocked();
 }
-// Effective reverse = the Debug gear override, else the truck. A change drives the "camera when in Reverse" rule. The phone is told the Debug
-// override or the truck's value; unchanged values are not re-sent.
+// Effective reverse = the vehicle's gear. A change drives the "camera when in Reverse" rule. The phone is told the vehicle's values (bench/test
+// builds: or the Debug page's simulated values); unchanged values are not re-sent.
 void UiController::evalSensorsLocked() {
-    const bool rev = prefs_.dbg_gear == 0 ? truck_reverse_ : prefs_.dbg_gear == 2;
+    const bool rev = truck_reverse_;   // the camera follows the VEHICLE's gear only (a bench-build gear simulation never moves the camera)
     if (rev != reverse_) {
         reverse_ = rev;
-        std::cout << "[Ui] reverse=" << rev << (prefs_.dbg_gear ? " (Debug gear override)" : " (truck)") << std::endl;
+        std::cout << "[Ui] reverse=" << rev << " (vehicle)" << std::endl;
         if (prefs_.auto_cam_reverse) { if (rev) { prev_mode_ = mode_; mode_ = Mode::FullCam; } else mode_ = prev_mode_; }
     }
-    const int truck_drv = truck_driving_ >= 0 ? truck_driving_ : (truck_moving_ ? 26 : 0);     // 26 = no keyboard + no config + short messages (video stays)
+    const int truck_drv = truck_driving_ >= 0 ? truck_driving_ : (truck_moving_ ? 26 : 0);     // 26 = the standard "moving" driving-status mask
 #ifdef AA_BRIDGE_DEBUG_SENSORS
-    const int drv = prefs_.dbg_driving == 0 ? truck_drv : prefs_.dbg_driving == 2 ? 26 : 0;     // bench/test builds only: the Debug page can override the vehicle's driving status
+    const int drv = prefs_.dbg_driving == 0 ? truck_drv : prefs_.dbg_driving == 2 ? 26 : 0;     // bench/test builds only: the Debug page can simulate the vehicle's driving status
 #else
-    const int drv = truck_drv;                                                                   // release builds: what the vehicle reports is what the phone is told, no override
+    const int drv = truck_drv;                                                                   // release builds: what the vehicle reports is what the phone is told
+#endif
+#ifdef AA_BRIDGE_DEBUG_SENSORS
+    if (gear_sink_ && prefs_.dbg_gear != sent_gear_) { sent_gear_ = prefs_.dbg_gear; gear_sink_(prefs_.dbg_gear); }   // bench simulation of the gear sensor: Vehicle relays the real gear
+    if (motion_sink_ && prefs_.dbg_driving != sent_motion_) { sent_motion_ = prefs_.dbg_driving; motion_sink_(prefs_.dbg_driving); }   // bench simulation of the speed/gear/brake sensors
 #endif
     const bool night = prefs_.dbg_night == 0 ? truck_night_ == 1 : prefs_.dbg_night == 2;
     if (sensor_sink_ && (drv != sent_driving_ || (night ? 1 : 0) != sent_night_)) {
@@ -170,6 +211,12 @@ void UiController::evalSensorsLocked() {
     }
 }
 void UiController::setEnergy(const obd::Snapshot& s) { std::lock_guard<std::mutex> l(m_); obd_ = s; obd_have_ = true; }
+void UiController::setBluetooth(const BtSnapshot& s) {
+    std::lock_guard<std::mutex> l(m_);
+    if (bt_have_ && s == bt_) return;
+    bt_ = s; bt_have_ = true;
+    if (menu_.screen() == Screen::Connections) renderOverlayLocked();
+}
 // Rows in priority order: what a smaller window would keep is at the top.
 void UiController::fillEnergyLocked(Model& m) const {
     const obd::Snapshot& s = obd_; const int64_t now = s.now_ms;
@@ -251,7 +298,7 @@ void UiController::setVisibleWindow(int x, int y, int w, int h) {
 }
 
 // After the window moved (from the vehicle's margins or from its touch aspect): a phone that is already up was advertised and laid out for the old
-// one (it connected before the vehicle announced its window, ui51a: AA laid out 1920 wide). Tell it the new layout: in Split the pane request is
+// one (it connected before the vehicle announced its window: AA laid out 1920 wide). Tell it the new layout: in Split the pane request is
 // re-issued by applyLayoutOnlyLocked (its bookkeeping is reset), otherwise a full-window UpdateUiConfig via the Restoring path. Then cache it.
 void UiController::windowChangedLocked(bool changed) {
     if (changed && phone_session_ && ui_config_cb_ && cfg_.window_relayout) {
@@ -291,6 +338,11 @@ Model UiController::modelLocked() const {
         b << "Driving status " << (truck_driving_ < 0 ? std::string("?") : std::to_string(truck_driving_)) << "   Night " << (truck_night_ < 0 ? "?" : truck_night_ ? "yes" : "no")
           << "   Sent to phone: " << (sent_driving_ < 0 ? 0 : sent_driving_) << (sent_night_ == 1 ? " / night" : " / day");
         m.truck_line1 = a.str(); m.truck_line2 = b.str();
+        // the same facts as key / value pairs for the Debug "Vehicle reports" grid (Camera / CPU / Phone are added below while Debug is up)
+        m.vehicle_kv = {{"Gear", gearName(truck_gear_)}, {"Parking brake", truck_pb_ < 0 ? "?" : truck_pb_ ? "On" : "Off"},
+                        {"Speed", truck_speed_e3_ >= 0 ? std::to_string((int)(truck_speed_e3_ * 3.6 / 1000.0 + 0.5)) + " km/h" : "?"},
+                        {"Driving status", truck_driving_ < 0 ? std::string("?") : std::to_string(truck_driving_)}, {"Night", truck_night_ < 0 ? "?" : truck_night_ ? "Yes" : "No"},
+                        {"Sent to phone", std::to_string(sent_driving_ < 0 ? 0 : sent_driving_) + (sent_night_ == 1 ? " / night" : " / day")}};
     }
     m.energy_shown = cfg_.obd_enable; if (m.energy_shown) fillEnergyLocked(m);
     m.precond_shown = cfg_.precondition_button; m.precond = precond_; m.base_art = comp_->baseArt(); m.pip_corners = cfg_.pip_corners; m.corner_restore = cfg_.pip_corner_restore && comp_->uiBlender(); m.pip_dragging = pipd_ == PipDrag::Dragging || pinch_ != Pinch::None;   // window moving/resizing: no corner covers (they would trail)
@@ -299,12 +351,32 @@ Model UiController::modelLocked() const {
     m.cam_view = compute(Mode::FullCam, full, vw_, vh_, cfg_.camera_width, cfg_.camera_height, false, true).camera.rect;
     m.status = std::string(phone_ ? "Phone connected" : "No phone") + "  |  " + (camera_ ? "Camera OK" : "No camera");
     m.build = build_tag_;
+    if (menu_.screen() == Screen::Settings || menu_.screen() == Screen::Debug || menu_.screen() == Screen::Connections) { std::ifstream hw("/run/aab-home"); std::getline(hw, m.home_wifi); }   // written by the home-mode station script
+    if (bt_have_) {                                                                  // Connections page: Bluetooth as BtBootstrap last saw it
+        for (const auto& d : bt_.phones) { Model::BtDevice b; b.name = d.name; b.addr = d.addr; b.connected = d.connected; b.refused = d.refused; m.bt_phones.push_back(b); }
+        m.bt_phone_radio = bt_.phone_radio; m.bt_vehicle_radio = bt_.vehicle_radio; m.bt_vehicle_paired = bt_.vehicle_paired;
+        m.bt_vehicle_name = bt_.vehicle_name; m.bt_vehicle_connected = bt_.vehicle_connected;
+    } else { m.bt_phone_radio = cfg_.bt_name; m.bt_vehicle_radio = cfg_.bt_call_bridge ? cfg_.bt_call_name : std::string(); }
+    if (menu_.screen() == Screen::Debug) {                                           // SOFTWARE row (A/B image only: /run/aab-slot exists)
+        std::ifstream sl("/run/aab-slot"); std::string slot; if (sl >> slot) {
+            m.software_line = build_tag_ + ", slot " + (slot == "a" ? "A" : slot == "b" ? "B" : slot) + (std::ifstream("/run/aab-tryboot").good() ? " (trial boot)" : "");
+            std::ifstream st("/etc/aa-bridge/update-staged"); std::string v; if (st >> v) m.update_staged = v;
+        }
+        std::ifstream uf("/run/aab-update-status"); std::string uline; if (std::getline(uf, uline) && !uline.empty()) {
+            const int64_t now_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            parseUpdateStatus(uline, now_s, m.update_line, m.update_hint);
+        }
+    }
     m.light = prefs_.theme == 2 || (prefs_.theme == 0 && sent_night_ != 1);        // Auto: the appearance follows the night mode the phone is told (vehicle, or the Debug override)
     m.split_drag_enabled = splitDragOn(); m.split_dragging = split_drag_; m.split_edge = split_edge_; m.mode_changed_ms = mode_changed_ms_;
     if (menu_.screen() == Screen::Debug) {                                           // third readout line (only read while the page is up)
         std::ostringstream s; s << "Camera " << cfg_.camera_width << "x" << cfg_.camera_height << "   ";
         std::ifstream t("/sys/class/thermal/thermal_zone0/temp"); long mc = -1; if (t >> mc) s << "CPU " << (mc + 500) / 1000 << " C   ";
         s << (split_hold_ ? "Split: waiting for the phone's layout" : phone_session_ ? "Phone session up" : "No phone session");
+        m.vehicle_kv.push_back({"Camera", std::to_string(cfg_.camera_width) + "x" + std::to_string(cfg_.camera_height)});
+        m.vehicle_kv.push_back({"CPU", mc >= 0 ? std::to_string((mc + 500) / 1000) + " \xc2\xb0" "C" : "?"});
+        m.vehicle_kv.push_back({"Phone", split_hold_ ? "Waiting for layout" : phone_session_ ? "Session up" : "No session"});
+        s << "   Home Wi-Fi " << (m.home_wifi.empty() ? "off" : m.home_wifi);
         m.info_line = s.str();
     }
     return m;
@@ -471,7 +543,7 @@ void UiController::renderOverlayLocked() {
     const Model m = modelLocked();
     menu_.render(canvas_, m, nowMs());
     router_.setButtons(menu_.buttons());
-    if (!menu_.needsPanel(m)) {                              // live Android Auto, pill collapsed/open: only the right-edge strip has content
+    if (!menu_.needsPanel(m)) {                              // live Android Auto, control bar shown or hidden: only the bar region (handleRect) has content
         const Rect hr = handleRect(canvas_.w(), canvas_.h());
         handle_buf_.assign((size_t)hr.w * hr.h * 4, 0);
         for (int y = 0; y < hr.h; ++y)
@@ -543,8 +615,21 @@ void UiController::onTouchLocked(int x, int y, int action, const TouchFrame* fra
         if (action != 2) renderOverlayLocked();
         return;
     }
+    if (wake_swallow_) { if (action == 1) wake_swallow_ = false; return; }   // rest of a wake-zone tap: nothing reaches Android Auto
     Routed r = router_.route(x, y, static_cast<Action>(action));
-    const bool woke = menu_.noteActivity(nowMs());          // any touch brings the pill / window buttons back for a few seconds
+    bool woke;
+    const int64_t tnow = nowMs();
+    if (prefs_.exp_wake_zone && menu_.screen() == Screen::Hidden && !Menu::fullPage(mode_) && !menu_.awakeAt(tnow)) {
+        // Experimental "bar wakes from the top only": while the bar is hidden, only a tap in its (invisible) top-centre band brings it up, and that
+        // tap is swallowed (Maps' turn card lives up there). Taps on the camera pane still wake the window buttons. Everything else is Android Auto's.
+        const Rect zone = handleRect(canvas_.w(), canvas_.h());
+        if (action == 0 && zone.contains(r.ox, r.oy)) {
+            menu_.noteActivity(tnow); wake_swallow_ = true;
+            std::cout << "[Ui] bar wake (top zone, touch at " << r.ox << "," << r.oy << ")" << std::endl;
+            renderOverlayLocked(); return;
+        }
+        woke = r.target == Target::Camera ? menu_.noteActivity(tnow) : false;
+    } else woke = menu_.noteActivity(tnow);          // any touch brings the pill / window buttons back for a few seconds
     if (woke) std::cout << "[Ui] pill wake (touch at " << x << "," << y << " target " << (int)r.target << ")" << std::endl;
     switch (r.target) {
     case Target::Phone:
@@ -604,7 +689,7 @@ bool UiController::pinchLocked(const TouchFrame& f) {
         return true;
     }
     // start (full-screen camera): second finger down while the first one is on the camera picture -> pinch zoom
-    if (raw == 5 && pts.size() >= 2 && (mode_ == Mode::FullCam || mode_ == Mode::Split) && !zone_edit_ && camera_ && menu_.screen() != Screen::Settings && menu_.screen() != Screen::Debug
+    if (raw == 5 && pts.size() >= 2 && (mode_ == Mode::FullCam || mode_ == Mode::Split) && !zone_edit_ && camera_ && !Menu::page(menu_.screen())
         && router_.currentTarget() == Target::Camera) {
         double d = dist(pts[0], pts[1]);
         if (d < 12) return false;
@@ -735,14 +820,37 @@ void UiController::applyIntentLocked(const Intent& it) {
         std::cout << "[Ui] USER REQUESTED: reboot the Pi (Debug page)" << std::endl;
         (void)::system("sync; (sleep 0.3; systemctl reboot) > /dev/null 2>&1 &");
         break;
+    case Intent::SysApplyUpdate:
+        std::cout << "[Ui] USER REQUESTED: restart into the staged update (Debug page)" << std::endl;
+        (void)::system("sync; (sleep 0.3; /usr/local/sbin/aab-update-apply) > /dev/null 2>&1 &");
+        break;
+#ifdef AA_BRIDGE_DEBUG_SENSORS   // bench/test builds only (the Menu never produces these intents in release builds)
     case Intent::SetDbgGear: prefs_.dbg_gear = it.i; save = true; break;
     case Intent::SetDbgDriving: prefs_.dbg_driving = it.i; save = true; break;
+#endif
     case Intent::SetDbgNight: prefs_.dbg_night = it.i; save = true; break;
     case Intent::ResetCamView: prefs_.cam_zoom = 1.0; prefs_.cam_cx = prefs_.cam_cy = 0.5; save = true; break;
     case Intent::SetCorner: prefs_.pip_corner = (Corner)it.i; cornerPos(prefs_.pip_corner, prefs_.pip_px, prefs_.pip_py); save = true; break;
     case Intent::SetSize: prefs_.pip_size = (PipSize)it.i; prefs_.pip_frac = pipWidthFraction(prefs_.pip_size); save = true; break;
     case Intent::SetSplit: prefs_.split_ratio = it.d; save = true; break;
-    case Intent::SetSplitDrag: prefs_.split_drag = it.i == 1; save = true; std::cout << "[Ui] USER SET: split divider drag " << (it.i == 1 ? "ON" : "OFF") << " (Debug)" << std::endl; if (split_drag_ && !prefs_.split_drag) { split_drag_ = false; split_hold_ = false; } break;
+    case Intent::SetSplitDrag: prefs_.split_drag = it.i == 1; save = true; std::cout << "[Ui] USER SET: split divider drag " << (it.i == 1 ? "ON" : "OFF") << " (Experimental)" << std::endl; if (split_drag_ && !prefs_.split_drag) { split_drag_ = false; split_hold_ = false; } break;
+    case Intent::SetExpHdCalling: prefs_.exp_hd_calling = std::clamp(it.i, 0, 2); save = true; std::cout << "[Ui] USER SET: HD calling " << (it.i == 0 ? "off" : it.i == 1 ? "probe" : "on") << " (Experimental)" << std::endl; break;
+    case Intent::SetExpHwDecode: prefs_.exp_hw_decode = it.i != 0; save = true; std::cout << "[Ui] USER SET: hardware video decode " << (prefs_.exp_hw_decode ? "on" : "off") << " (Experimental)" << std::endl; break;
+    case Intent::SetExpHomeWifi: prefs_.exp_home_wifi = it.i != 0; save = true; std::cout << "[Ui] USER SET: home wi-fi link while driving " << (prefs_.exp_home_wifi ? "on" : "off") << " (takes effect at the next start)" << std::endl; break;
+    case Intent::SetGpsSource: prefs_.gps_source = it.i ? 1 : 0; save = true; if (gps_sink_) gps_sink_(prefs_.gps_source); std::cout << "[Ui] USER SET: GPS source " << (it.i ? "phone" : "vehicle") << " (next phone connection)" << std::endl; break;
+    case Intent::SetExpSplitCover: prefs_.exp_split_cover = it.i != 0; save = true; applyLayoutOnlyLocked(); std::cout << "[Ui] USER SET: full-width camera in Split " << (prefs_.exp_split_cover ? "on" : "off") << std::endl; break;
+    case Intent::SetExpWakeZone: prefs_.exp_wake_zone = it.i != 0; save = true; std::cout << "[Ui] USER SET: bar wakes from the top only " << (prefs_.exp_wake_zone ? "on" : "off") << std::endl; break;
+    case Intent::BtForget:
+        if (it.i >= 0 && it.i < (int)bt_.phones.size()) {
+            const auto& d = bt_.phones[it.i];
+            std::cout << "[Ui] USER: forget bluetooth device " << (d.name.empty() ? d.addr : d.name) << " (" << d.addr << ")" << (bt_sink_ ? "" : " - no Bluetooth, nothing done") << std::endl;
+            if (bt_sink_) bt_sink_(1, d.addr);
+        }
+        break;
+    case Intent::BtReset:
+        std::cout << "[Ui] USER: reset bluetooth" << (bt_sink_ ? "" : " - no Bluetooth, nothing done") << std::endl;
+        if (bt_sink_) bt_sink_(2, std::string());
+        break;
     case Intent::SetTheme: prefs_.theme = std::clamp(it.i, 0, 2); save = true; std::cout << "[Ui] appearance: " << (it.i == 0 ? "auto" : it.i == 1 ? "dark" : "light") << std::endl; break;
     case Intent::SetAutoCam: prefs_.auto_cam_reverse = it.i != 0; save = true; break;
     case Intent::ResetRoi: prefs_.roi = Roi(); zone_edit_ = false; save = true; break;
@@ -846,18 +954,23 @@ void UiController::commandLocked(const std::string& line, bool& save, bool& ok) 
     else if (c == "camera") camera_ = (a == "1");
     else if (c == "moving") moving_ = (a == "1");
     else if (c == "reverse") { truck_reverse_ = (a == "1"); evalSensorsLocked(); }       // simulates the truck's gear sensor
-    else if (c == "dbg") {                                  // dbg gear|driving|night <n>  (same values as the Debug page rows)
+    else if (c == "dbg") {                                  // dbg night <n> (bench/test builds also: dbg gear|driving <n>); same values as the Debug page rows
         std::string k = a; int n = -1; is >> n;
-        if (k == "gear" && n >= 0 && n <= 3) { prefs_.dbg_gear = n; save = true; }
+        if (k == "night" && n >= 0 && n <= 2) { prefs_.dbg_night = n; save = true; }
+#ifdef AA_BRIDGE_DEBUG_SENSORS
+        else if (k == "gear" && n >= 0 && n <= 3) { prefs_.dbg_gear = n; save = true; }
         else if (k == "driving" && n >= 0 && n <= 2) { prefs_.dbg_driving = n; save = true; }
-        else if (k == "night" && n >= 0 && n <= 2) { prefs_.dbg_night = n; save = true; }
+#endif
         else ok = false;
         if (ok) evalSensorsLocked();
     }
     else if (c == "truck") {                                // truck <what> <value>: simulate a truck sensor reading (see setTruckSensor)
         int what = -1, val = 0; std::istringstream r(line.substr(line.find("truck") + 5)); r >> what >> val;
-        switch (what) { case 3: truck_gear_ = val; break; case 4: truck_pb_ = val; break; case 5: truck_speed_e3_ = val; break; case 6: truck_driving_ = val; break; case 7: truck_night_ = val; break;
-                        case 1: truck_reverse_ = val != 0; break; case 2: truck_moving_ = moving_ = val != 0; break; default: ok = false; }
+        switch (what) { case 3: truck_gear_ = val; break; case 4: truck_pb_ = val; break; case 5: truck_speed_e3_ = val; break; case 7: truck_night_ = val; break; case 1: truck_reverse_ = val != 0; break;
+#ifdef AA_BRIDGE_DEBUG_SENSORS                              // bench/test builds only: these change the driving status the phone is told
+                        case 6: truck_driving_ = val; break; case 2: truck_moving_ = moving_ = val != 0; break;
+#endif
+                        default: ok = false; }
         if (ok) evalSensorsLocked();
     }
     else if (c == "menu") { if (a == "open") menu_.open(); else if (a == "close") menu_.hide(); else if (a == "settings") menu_.openSettings(); else ok = false; menu_.noteActivity(nowMs()); }
@@ -867,7 +980,7 @@ void UiController::commandLocked(const std::string& line, bool& save, bool& ok) 
 }
 
 // ---- background loop: control FIFO + menu timers ----
-// Zoom self-heal. A zoomed camera that the mixer cannot keep up with (ui49a) leaves the picture seconds behind, and because the zoom is a saved
+// Zoom self-heal. A zoomed camera that the mixer cannot keep up with leaves the picture seconds behind, and because the zoom is a saved
 // preference every restart inherits it. If the mixer lag stays above cam_zoom_lag_reset_ms for cam_zoom_lag_reset_hold_s while the camera is
 // zoomed, the zoom is reset and saved (logged); the lag guard's restart, if it still comes, then starts clean.
 void UiController::zoomLagTickLocked(int64_t now) {
@@ -932,7 +1045,7 @@ void UiController::writeStatusLocked() {
     const Prefs& p = prefs_;
     f << "{\"mode\":\"" << modeName(mode_) << "\",\"start_mode\":\"" << modeName(p.start_mode) << "\",\"phone\":" << (phone_ ? "true" : "false")
       << ",\"camera\":" << (camera_ ? "true" : "false") << ",\"moving\":" << (moving_ ? "true" : "false")
-      << ",\"menu\":\"" << (menu_.screen() == Screen::Hidden ? "hidden" : menu_.screen() == Screen::Home ? "home" : menu_.screen() == Screen::Settings ? "settings" : menu_.screen() == Screen::Debug ? "debug" : "zone") << "\""
+      << ",\"menu\":\"" << (menu_.screen() == Screen::Hidden ? "hidden" : menu_.screen() == Screen::Home ? "home" : menu_.screen() == Screen::Settings ? "settings" : menu_.screen() == Screen::Debug ? "debug" : menu_.screen() == Screen::Experimental ? "experimental" : menu_.screen() == Screen::Connections ? "connections" : "zone") << "\""
       << ",\"touch\":[" << touch_w_ << "," << touch_h_ << "],\"pip_corner\":\"" << cornerName(p.pip_corner) << "\",\"pip_size\":\"" << sizeName(p.pip_size)
       << "\",\"split_ratio\":" << p.split_ratio << ",\"auto_cam_reverse\":" << (p.auto_cam_reverse ? "true" : "false")
       << ",\"roi\":[" << p.roi.x << "," << p.roi.y << "," << p.roi.w << "," << p.roi.h << "]}\n";
@@ -967,6 +1080,12 @@ bool UiController::loadPrefs(const std::string& path, Prefs& p) {
             else if (k == "start_settings") p.start_settings = (v == "1");
             else if (k == "theme") p.theme = std::clamp(std::stoi(v), 0, 2);
             else if (k == "split_drag") p.split_drag = v == "1";
+            else if (k == "exp_hd_calling") p.exp_hd_calling = std::clamp(std::stoi(v), 0, 2);
+            else if (k == "exp_hw_decode") p.exp_hw_decode = (v == "1");
+            else if (k == "exp_home_wifi") p.exp_home_wifi = (v == "1");
+            else if (k == "gps_source") p.gps_source = (v == "1") ? 1 : 0;
+            else if (k == "exp_wake_zone") p.exp_wake_zone = (v == "1");
+            else if (k == "exp_split_cover") p.exp_split_cover = (v == "1");
             else if (k == "start_last") p.start_last = (v == "1");
             else if (k == "last_mode") parseMode(v, p.last_mode);
             else if (k == "cam_fill") p.cam_fill = (v == "1");
@@ -988,7 +1107,8 @@ bool UiController::savePrefs(const std::string& path, const Prefs& p) {
         << "\npip_px=" << p.pip_px << "\npip_py=" << p.pip_py << "\npip_size=" << sizeName(p.pip_size) << "\npip_frac=" << p.pip_frac << "\nsplit_h=" << p.split_ratio << "\nauto_cam_reverse=" << (p.auto_cam_reverse ? 1 : 0)
         << "\nroi=" << p.roi.x << " " << p.roi.y << " " << p.roi.w << " " << p.roi.h
         << "\ndbg_gear=" << p.dbg_gear << "\ndbg_driving=" << p.dbg_driving << "\ndbg_night=" << p.dbg_night << "\nstart_settings=" << (p.start_settings ? 1 : 0) << "\nstart_last=" << (p.start_last ? 1 : 0) << "\nlast_mode=" << modeName(p.last_mode) << "\ncam_fill=" << (p.cam_fill ? 1 : 0) << "\ncam_mirror=" << (p.cam_mirror ? 1 : 0) << "\ncam_flip=" << (p.cam_flip ? 1 : 0)
-        << "\ncam_zoom=" << p.cam_zoom << "\ncam_center=" << p.cam_cx << " " << p.cam_cy << "\ntheme=" << p.theme << "\nsplit_drag=" << (p.split_drag ? 1 : 0) << "\n"; }
+        << "\ncam_zoom=" << p.cam_zoom << "\ncam_center=" << p.cam_cx << " " << p.cam_cy << "\ntheme=" << p.theme << "\nsplit_drag=" << (p.split_drag ? 1 : 0)
+        << "\nexp_hd_calling=" << p.exp_hd_calling << "\nexp_hw_decode=" << (p.exp_hw_decode ? 1 : 0) << "\nexp_home_wifi=" << (p.exp_home_wifi ? 1 : 0) << "\ngps_source=" << p.gps_source << "\nexp_wake_zone=" << (p.exp_wake_zone ? 1 : 0) << "\nexp_split_cover=" << (p.exp_split_cover ? 1 : 0) << "\n"; }
     // Durable replace: the data must be on the card BEFORE the rename, otherwise a power cut right after a settings change can leave a
     // renamed-but-empty prefs file (all settings lost). Then the directory entry is synced too.
     { int fd = ::open(tmp.c_str(), O_RDONLY); if (fd >= 0) { ::fsync(fd); ::close(fd); } }

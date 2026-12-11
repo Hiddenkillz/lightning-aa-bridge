@@ -35,6 +35,29 @@ struct FakeVehicle {                       // a head unit (Hands-Free) talking t
     void clear() { all.clear(); }
 };
 
+// one end-to-end wideband-speech (bt_hfp_wbs) scenario through CallCore: the phone always offers mSBC (+BCS:2); the vehicle's AT+BRSF always
+// claims codec negotiation; vehListsMsbc controls whether its AT+BAC includes codec 2. Checks what each leg's SCO should finally use.
+static void wbsScenario(const char* label, int mode, bool phoneWbs, bool vehWbs, bool vehListsMsbc, int expectPhone, int expectVeh) {
+    CallCore core; FakePhone ph; FakeVehicle veh; ph.hf = &core.phone; veh.ag = &core.vehicle;
+    core.phone.send = [&](const std::string& s) { ph.onBytes(s); };
+    core.vehicle.send = [&](const std::string& s) { veh.onBytes(s); };
+    core.configureWbs(mode, phoneWbs, vehWbs);
+    core.phone.start();
+    veh.say("AT+BRSF=1015");                                     // already includes bit 7 (0x80): the vehicle claims codec negotiation too
+    veh.say("AT+CIND=?"); veh.say("AT+CIND?"); veh.say("AT+CMER=3,0,0,1");
+    veh.clear();
+    veh.say(vehListsMsbc ? "AT+BAC=1,2" : "AT+BAC=1");
+    ph.unsolicited("\r\n+BCS: 2\r\n"); ph.unsolicited("\r\nOK\r\n");    // the phone (AG) offers mSBC before opening its call audio
+    bool pending = core.vehicle.beginAudioOpen(core.wantVehicleMsbc(), 1000);   // the bridge opens the vehicle leg's audio
+    if (pending) {
+        size_t p = veh.all.rfind("+BCS: ");
+        int offered = p == std::string::npos ? 1 : toInt(veh.all.substr(p + 6, 1));
+        veh.say("AT+BCS=" + std::to_string(offered));            // the vehicle agrees with whatever the AG offered
+    }
+    CHK(core.phone.selectedCodec() == expectPhone, std::string(label) + ": phone leg settles on codec " + std::to_string(expectPhone));
+    CHK(core.vehicle.selectedCodec() == expectVeh, std::string(label) + ": vehicle leg settles on codec " + std::to_string(expectVeh));
+}
+
 int main() {
     CallCore core; FakePhone ph; FakeVehicle veh; ph.hf = &core.phone; veh.ag = &core.vehicle;
     core.phone.send = [&](const std::string& s) { ph.onBytes(s); };
@@ -63,14 +86,14 @@ int main() {
 
     // ---- incoming call
     veh.clear();
-    ph.unsolicited("\r\n+CIEV: 3,1\r\n"); ph.unsolicited("\r\nRING\r\n"); ph.unsolicited("\r\n+CLIP: \"+12565550123\",145\r\n");
+    ph.unsolicited("\r\n+CIEV: 3,1\r\n"); ph.unsolicited("\r\nRING\r\n"); ph.unsolicited("\r\n+CLIP: \"+18005550123\",145\r\n");
     CHK(has(veh.all, "+CIEV: 3,1"), "callsetup=1 forwarded to the vehicle immediately");
-    CHK(core.vehicle.number == "+12565550123" && core.vehicle.numberType == 145, "caller id captured");
-    core.tick(1000); CHK(has(veh.all, "RING") && has(veh.all, "+CLIP: \"+12565550123\",145"), "ring generated for the vehicle with caller id");
+    CHK(core.vehicle.number == "+18005550123" && core.vehicle.numberType == 145, "caller id captured");
+    core.tick(1000); CHK(has(veh.all, "RING") && has(veh.all, "+CLIP: \"+18005550123\",145"), "ring generated for the vehicle with caller id");
     size_t n1 = veh.all.size(); core.tick(1500); CHK(veh.all.size() == n1, "no second ring after 0.5 s");
     core.tick(3600); CHK(veh.all.size() > n1, "ring repeats after 2.5 s");
     CHK(!audio_now, "no call audio while it is only ringing");
-    veh.clear(); veh.say("AT+CLCC"); CHK(has(veh.all, "+CLCC: 1,1,4,0,0,\"+12565550123\",145"), "AT+CLCC shows the incoming call");
+    veh.clear(); veh.say("AT+CLCC"); CHK(has(veh.all, "+CLCC: 1,1,4,0,0,\"+18005550123\",145"), "AT+CLCC shows the incoming call");
 
     // ---- vehicle answers
     ph.got.clear(); veh.clear(); veh.say("ATA");
@@ -85,7 +108,7 @@ int main() {
     ph.unsolicited("\r\n+CIEV: 2,0\r\n"); CHK(!audio_now && core.vehicle.number.empty(), "call end drops audio and clears the number");
 
     // ---- outgoing call from the vehicle
-    ph.got.clear(); veh.clear(); veh.say("ATD2565550199;"); CHK(!ph.got.empty() && ph.got.back() == "ATD2565550199;", "dial forwarded with the number");
+    ph.got.clear(); veh.clear(); veh.say("ATD8005550199;"); CHK(!ph.got.empty() && ph.got.back() == "ATD8005550199;", "dial forwarded with the number");
     ph.unsolicited("\r\n+CIEV: 3,2\r\n"); CHK(audio_now, "dialing asks for call audio (ringback / answer)");
     CHK(std::find(ph.got.begin(), ph.got.end(), "AT+CLCC") == ph.got.end(), "number known from the vehicle's dial: no call-list query needed");
     ph.unsolicited("\r\n+CIEV: 3,0\r\n"); ph.unsolicited("\r\n+CIEV: 2,1\r\n"); ph.unsolicited("\r\n+CIEV: 2,0\r\n"); CHK(!audio_now, "outgoing call ended");
@@ -93,16 +116,16 @@ int main() {
     ph.got.clear(); veh.say("AT+VTS=5"); CHK(ph.got.back() == "AT+VTS=5", "DTMF forwarded");
     ph.got.clear(); veh.say("AT+BVRA=1"); CHK(ph.got.back() == "AT+BVRA=1", "voice assistant request forwarded to the phone");
 
-    // ---- a call dialled ON THE PHONE: no +CLIP comes; the bridge must ask the call list and give the vehicle the number (ui36: 'Unknown caller')
+    // ---- a call dialled ON THE PHONE: no +CLIP comes; the bridge must ask the call list and give the vehicle the number (otherwise 'Unknown caller')
     ph.got.clear(); veh.clear(); ph.unsolicited("\r\n+CIEV: 3,2\r\n");
     CHK(std::find(ph.got.begin(), ph.got.end(), "AT+CLCC") != ph.got.end(), "outgoing call with no number -> the phone is asked for its call list");
-    ph.unsolicited("\r\n+CLCC: 1,0,2,0,0,\"2055550123\",129\r\n\r\nOK\r\n");
-    veh.clear(); veh.say("AT+CLCC"); CHK(has(veh.all, "+CLCC: 1,0,2,0,0,\"2055550123\",129"), "vehicle's call list now carries the dialled number");
+    ph.unsolicited("\r\n+CLCC: 1,0,2,0,0,\"8005550123\",129\r\n\r\nOK\r\n");
+    veh.clear(); veh.say("AT+CLCC"); CHK(has(veh.all, "+CLCC: 1,0,2,0,0,\"8005550123\",129"), "vehicle's call list now carries the dialled number");
     ph.unsolicited("\r\n+CIEV: 2,1\r\n"); ph.unsolicited("\r\n+CIEV: 3,0\r\n");                                   // Android order: call=1, then callsetup=0
     { int n = 0; for (auto& g : ph.got) if (g == "AT+CLCC") ++n; CHK(n == 1, "asked once per call, not on every state change"); }
     ph.unsolicited("\r\n+CIEV: 2,0\r\n"); CHK(core.vehicle.number.empty(), "number cleared when the call ends");
-    ph.got.clear(); ph.unsolicited("\r\n+CIEV: 3,1\r\n"); ph.unsolicited("\r\nRING\r\n\r\n+CLIP: \"2565550142\",129\r\n");
-    CHK(core.vehicle.number == "2565550142", "incoming call: number from +CLIP as before");
+    ph.got.clear(); ph.unsolicited("\r\n+CIEV: 3,1\r\n"); ph.unsolicited("\r\nRING\r\n\r\n+CLIP: \"8005550142\",129\r\n");
+    CHK(core.vehicle.number == "8005550142", "incoming call: number from +CLIP as before");
     ph.unsolicited("\r\n+CIEV: 3,0\r\n"); ph.unsolicited("\r\n+CIEV: 2,1\r\n"); ph.unsolicited("\r\n+CIEV: 2,0\r\n");
 
     // ---- a phone call that started on the phone itself (outgoing), phone drops, battery
@@ -129,8 +152,8 @@ int main() {
       ::close(A[0]); std::this_thread::sleep_for(std::chrono::milliseconds(300)); t.join();
       CHK(why && std::string(why) == "side A closed", "pump ends when one side closes");
       ::close(A[1]); ::close(B[0]); ::close(B[1]); }
-    // ---- re-chunking to the destination's SCO packet size (ui36a: 60-byte phone packets written to a 64-byte dongle link = silence)
-    { // AUTO sizing: each side is written in the packet size it sends us (ui41a: the USB dongle delivers 48 B and silently drops 64 B packets)
+    // ---- re-chunking to the destination's SCO packet size (observed: 60-byte phone packets written to a 64-byte dongle link = silence)
+    { // AUTO sizing: each side is written in the packet size it sends us (observed: the USB dongle delivers 48 B and silently drops 64 B packets)
       int A[2], B[2]; CHK(::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, A) == 0 && ::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, B) == 0, "socketpairs");
       std::atomic<bool> stop{false}; btcall::PumpStats st; const char* why = nullptr;
       std::thread t([&] { why = btcall::pumpAudio(A[1], B[1], stop, st, 0, -1, -1); });
@@ -174,5 +197,95 @@ int main() {
       CHK(sizesA.size() == 20 && allA && bytesA == 960, "B -> A: 16 x 60 bytes arrive as 20 x 48-byte packets");
       ::close(A[0]); std::this_thread::sleep_for(std::chrono::milliseconds(300)); stop = true; t.join();
       ::close(A[1]); ::close(B[0]); ::close(B[1]); }
+    // ---- wideband speech / HD calling (bt_hfp_wbs) -----------------------------------------------------------------------------------
+    // HfClient: BRSF codec bit only when enabled, AT+BAC sent right after
+    { HfClient hf; FakePhone fp; fp.hf = &hf; hf.send = [&](const std::string& s) { fp.onBytes(s); };
+      hf.start();
+      CHK(hf.ready(), "wbs off: handshake still completes");
+      bool sawBac = false, sawBit = false; for (auto& g : fp.got) { if (startsWith(g.c_str(), "AT+BAC")) sawBac = true; if (g == "AT+BRSF=36") sawBit = true; }
+      CHK(sawBit && !sawBac, "wbs off (mode 0): BRSF=36 unchanged, no AT+BAC at all"); }
+    { HfClient hf; FakePhone fp; fp.hf = &hf; hf.send = [&](const std::string& s) { fp.onBytes(s); };
+      hf.setWbsMode(2); hf.setPhoneAdapterWbs(true); hf.start();
+      CHK(hf.ready(), "wbs on: handshake still completes with the codec bit claimed");
+      CHK(std::find(fp.got.begin(), fp.got.end(), "AT+BRSF=164") != fp.got.end(), "wbs on (mode 2): BRSF claims codec negotiation (bit 7: 36+128=164)");
+      CHK(std::find(fp.got.begin(), fp.got.end(), "AT+BAC=1") != fp.got.end(), "wbs on, vehicle capability not yet known at start: AT+BAC restricted to CVSD only"); }
+    { HfClient hf; FakePhone fp; fp.hf = &hf; hf.send = [&](const std::string& s) { fp.onBytes(s); };
+      hf.setWbsMode(1); hf.setPhoneAdapterWbs(true); hf.start();
+      CHK(std::find(fp.got.begin(), fp.got.end(), "AT+BAC=1,2") != fp.got.end(), "wbs probe mode: AT+BAC always offers both 1 and 2 (to learn what the phone does)"); }
+    // HfClient: +BCS:2 -> AT+BCS=2 when allowed, AT+BCS=1 in probe mode / when the vehicle cannot
+    { HfClient hf; FakePhone fp; fp.hf = &hf; hf.send = [&](const std::string& s) { fp.onBytes(s); };
+      hf.setWbsMode(2); hf.setPhoneAdapterWbs(true); hf.setVehicleCapability(true); hf.start(); CHK(hf.ready(), "mode 2 handshake completes");
+      fp.got.clear(); fp.unsolicited("\r\n+BCS: 2\r\n");
+      CHK(!fp.got.empty() && fp.got.back() == "AT+BCS=2", "mode 2, vehicle can take mSBC: phone's +BCS:2 offer is accepted (AT+BCS=2)");
+      fp.unsolicited("\r\nOK\r\n"); CHK(hf.selectedCodec() == 2, "codec settled at 2 (mSBC) for the phone leg"); }
+    { HfClient hf; FakePhone fp; fp.hf = &hf; hf.send = [&](const std::string& s) { fp.onBytes(s); };
+      hf.setWbsMode(1); hf.setPhoneAdapterWbs(true); hf.setVehicleCapability(true); hf.start();
+      fp.got.clear(); fp.unsolicited("\r\n+BCS: 2\r\n");
+      CHK(!fp.got.empty() && fp.got.back() == "AT+BCS=1", "probe mode: always answers AT+BCS=1 even though the vehicle could take mSBC (audio stays CVSD)"); }
+    { HfClient hf; FakePhone fp; fp.hf = &hf; hf.send = [&](const std::string& s) { fp.onBytes(s); };
+      hf.setWbsMode(2); hf.setPhoneAdapterWbs(true); hf.setVehicleCapability(false); hf.start();
+      fp.got.clear(); fp.unsolicited("\r\n+BCS: 2\r\n");
+      CHK(!fp.got.empty() && fp.got.back() == "AT+BCS=1", "mode 2 but the vehicle cannot take mSBC right now: phone's codec 2 offer is declined (AT+BCS=1)"); }
+    // HfClient: AT+BAC resend when the vehicle capability changes
+    { HfClient hf; FakePhone fp; fp.hf = &hf; hf.send = [&](const std::string& s) { fp.onBytes(s); };
+      hf.setWbsMode(2); hf.setPhoneAdapterWbs(true); hf.start(); CHK(hf.ready(), "mode 2 ready for resend test");
+      fp.got.clear(); hf.setVehicleCapability(true);
+      CHK(!fp.got.empty() && fp.got.back() == "AT+BAC=1,2", "vehicle capability became available: AT+BAC re-sent offering mSBC");
+      fp.got.clear(); hf.setVehicleCapability(false);
+      CHK(!fp.got.empty() && fp.got.back() == "AT+BAC=1", "vehicle capability lost: AT+BAC re-sent restricted to CVSD");
+      fp.got.clear(); hf.setVehicleCapability(false);
+      CHK(fp.got.empty(), "no change in vehicle capability: AT+BAC is not resent redundantly"); }
+    // AgServer: BRSF bit only when enabled
+    { AgServer ag; std::string out; ag.send = [&](const std::string& s) { out += s; };
+      ag.feed("AT+BRSF=1015\r", 13); CHK(has(out, "+BRSF: 96"), "wbs off: AG's BRSF unchanged (96)"); }
+    { AgServer ag; ag.setWbsMode(2); ag.setAdapterWbs(true); std::string out; ag.send = [&](const std::string& s) { out += s; };
+      ag.feed("AT+BRSF=1015\r", 13); CHK(has(out, "+BRSF: 608"), "wbs on: AG claims codec negotiation too (bit 9: 96+512=608)"); }
+    // AgServer: AT+BAC parsing
+    { AgServer ag; std::string out; ag.send = [&](const std::string& s) { out += s; };
+      ag.feed("AT+BAC=1,2\r", 11); CHK(has(out, "OK") && ag.hfCodecs().size() == 2 && ag.hfCodecs()[0] == 1 && ag.hfCodecs()[1] == 2, "AT+BAC=1,2 parsed and OK'd");
+      out.clear(); ag.feed("AT+BAC=1\r", 9); CHK(has(out, "OK") && ag.hfCodecs().size() == 1 && ag.hfCodecs()[0] == 1, "AT+BAC=1 parsed and OK'd");
+      out.clear(); ag.feed("AT+BAC=x,y\r", 11); CHK(has(out, "ERROR"), "AT+BAC with garbage is refused with ERROR"); }
+    // AgServer: audio-open flow emits +BCS:2 and waits for AT+BCS=2
+    { AgServer ag; ag.setWbsMode(2); ag.setAdapterWbs(true); std::string out; ag.send = [&](const std::string& s) { out += s; };
+      ag.feed("AT+BRSF=1015\r", 13); ag.feed("AT+BAC=1,2\r", 11); out.clear();     // 1015 already claims codec negotiation (bit 7 set)
+      int cbCodec = -1; bool cbTimeout = false, cbCalled = false; ag.onAudioCodecSelected = [&](int c, bool t) { cbCodec = c; cbTimeout = t; cbCalled = true; };
+      bool pending = ag.beginAudioOpen(true, 1000);
+      CHK(pending && has(out, "+BCS: 2"), "opening audio with mSBC wanted, both sides claiming codec negotiation: offers +BCS:2");
+      out.clear(); ag.feed("AT+BCS=2\r", 9);
+      CHK(cbCalled && cbCodec == 2 && !cbTimeout && has(out, "OK"), "vehicle agrees: codec settled at 2 (mSBC)"); }
+    // AgServer: AT+BCS with wrong id -> ERROR + CVSD
+    { AgServer ag; ag.setWbsMode(2); ag.setAdapterWbs(true); std::string out; ag.send = [&](const std::string& s) { out += s; };
+      ag.feed("AT+BRSF=1015\r", 13); ag.feed("AT+BAC=1,2\r", 11);
+      int cbCodec = -1; bool cbTimeout = false; ag.onAudioCodecSelected = [&](int c, bool t) { cbCodec = c; cbTimeout = t; };
+      ag.beginAudioOpen(true, 1000); out.clear(); ag.feed("AT+BCS=9\r", 9);
+      CHK(has(out, "ERROR") && cbCodec == 1 && !cbTimeout, "vehicle answers AT+BCS with an unsupported id: ERROR and fall back to CVSD"); }
+    // AgServer: timeout -> CVSD
+    { AgServer ag; ag.setWbsMode(2); ag.setAdapterWbs(true);
+      ag.feed("AT+BRSF=1015\r", 13); ag.feed("AT+BAC=1,2\r", 11);
+      int cbCodec = -1; bool cbTimeout = false; ag.onAudioCodecSelected = [&](int c, bool t) { cbCodec = c; cbTimeout = t; };
+      ag.beginAudioOpen(true, 1000, 2000);
+      ag.tick(2999); CHK(cbCodec == -1, "not yet timed out with 1999 ms elapsed");
+      ag.tick(3001); CHK(cbCodec == 1 && cbTimeout, "no AT+BCS reply within the timeout: falls back to CVSD"); }
+    // AgServer: AT+BAC arriving after +BCS restarts selection
+    { AgServer ag; ag.setWbsMode(2); ag.setAdapterWbs(true); std::string out; ag.send = [&](const std::string& s) { out += s; };
+      ag.feed("AT+BRSF=1015\r", 13); ag.feed("AT+BAC=1\r", 9);
+      int cbCodec = -1; ag.onAudioCodecSelected = [&](int c, bool) { cbCodec = c; };
+      bool pending = ag.beginAudioOpen(true, 1000);
+      CHK(pending && has(out, "+BCS: 1"), "vehicle only listed CVSD so far: offers +BCS:1");
+      out.clear(); ag.feed("AT+BAC=1,2\r", 11);
+      CHK(has(out, "+BCS: 2"), "AT+BAC changed while codec selection was pending: restarts with +BCS:2");
+      out.clear(); ag.feed("AT+BCS=2\r", 9); CHK(cbCodec == 2, "restarted selection settles on mSBC"); }
+    // AgServer: no codec negotiation claimed by the HF -> no +BCS at all
+    { AgServer ag; ag.setWbsMode(2); ag.setAdapterWbs(true); std::string out; ag.send = [&](const std::string& s) { out += s; };
+      ag.feed("AT+BRSF=887\r", 12); out.clear();                                   // 887 = 1015 with bit 7 (codec negotiation) cleared
+      bool pending = ag.beginAudioOpen(true, 1000);
+      CHK(!pending && ag.selectedCodec() == 1 && out.find("+BCS") == std::string::npos, "HF did not claim codec negotiation: audio opens CVSD directly, no +BCS exchange"); }
+    // CallCore: end-to-end codec decision matrix
+    wbsScenario("mode 0 (off)",                      0, false, false, false, 1, 1);
+    wbsScenario("mode 1 (probe), both adapters wbs", 1, true,  true,  true,  1, 1);
+    wbsScenario("mode 2, both adapters wbs, vehicle lists mSBC", 2, true, true, true, 2, 2);
+    wbsScenario("mode 2, vehicle adapter cannot do wbs",         2, true, false, true, 1, 1);
+    wbsScenario("mode 2, vehicle adapter ok but never lists mSBC", 2, true, true, false, 1, 1);
+
     std::cout << (fails ? "HFP TEST FAILED" : "HFP ALL PASSED") << std::endl; return fails ? 1 : 0;
 }

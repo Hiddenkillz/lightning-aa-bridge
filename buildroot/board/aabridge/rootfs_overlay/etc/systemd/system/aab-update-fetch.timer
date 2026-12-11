@@ -1,0 +1,9 @@
+[Unit]
+Description=Look for an update bundle every 30 s (a tiny version-file GET; exits at once without a network)
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=30s
+
+[Install]
+WantedBy=timers.target

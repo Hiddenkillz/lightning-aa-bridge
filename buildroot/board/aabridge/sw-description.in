@@ -1,0 +1,19 @@
+software =
+{
+	version = "@VERSION@";
+	hardware-compatibility: [ "rpi4" ];
+	stable : {
+		slot-a : {
+			images: (
+				{ filename = "rootfs.squashfs"; type = "raw"; device = "/dev/mmcblk0p5"; sha256 = "@SHA_ROOT@"; installed-directly = true; },
+				{ filename = "boot-a.vfat";     type = "raw"; device = "/dev/mmcblk0p2"; sha256 = "@SHA_BOOTA@"; installed-directly = true; }
+			);
+		};
+		slot-b : {
+			images: (
+				{ filename = "rootfs.squashfs"; type = "raw"; device = "/dev/mmcblk0p6"; sha256 = "@SHA_ROOT@"; installed-directly = true; },
+				{ filename = "boot-b.vfat";     type = "raw"; device = "/dev/mmcblk0p3"; sha256 = "@SHA_BOOTB@"; installed-directly = true; }
+			);
+		};
+	};
+}

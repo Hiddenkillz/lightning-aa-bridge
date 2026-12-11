@@ -1,6 +1,8 @@
 [Unit]
 Description=Android Auto Bridge
 After=local-fs.target
+# never give up restarting (systemd's default start limit would stop a fast crash loop for good, before the safe mode in main.cpp kicks in)
+StartLimitIntervalSec=0
 # Deliberately NOT After=network/bluetooth: the USB gadget toward the truck
 # must come up as early as possible; Sync 4 gives up on a silent device.
 

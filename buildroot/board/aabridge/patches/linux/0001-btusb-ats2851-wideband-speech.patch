@@ -1,0 +1,19 @@
+btusb: let the kernel try wideband speech (mSBC / transparent SCO) on Actions Semi ATS2851 dongles
+
+SPDX-License-Identifier: GPL-2.0-only (a change to drivers/bluetooth/btusb.c of the Linux kernel)
+
+Without BTUSB_WIDEBAND_SPEECH the stack refuses BT_VOICE_TRANSPARENT sockets (EOPNOTSUPP) regardless of what the
+controller can do. The aa-bridge HD-calling experiment probes the result at start-up and falls back to CVSD.
+
+--- a/drivers/bluetooth/btusb.c
++++ b/drivers/bluetooth/btusb.c
+@@ -722,7 +722,8 @@
+ 						     BTUSB_WIDEBAND_SPEECH },
+ 
+ 	/* Actions Semiconductor ATS2851 based devices */
+-	{ USB_DEVICE(0x10d7, 0xb012), .driver_info = BTUSB_ACTIONS_SEMI },
++	{ USB_DEVICE(0x10d7, 0xb012), .driver_info = BTUSB_ACTIONS_SEMI |
++						     BTUSB_WIDEBAND_SPEECH },
+ 
+ 	/* Silicon Wave based devices */
+ 	{ USB_DEVICE(0x0c10, 0x0000), .driver_info = BTUSB_SWAVE },

@@ -54,14 +54,32 @@ int main() {
       Prefs a; a.pip_px = 0.123; a.pip_py = 0.456; CHECK(UiController::savePrefs(f, a)); Prefs b; CHECK(UiController::loadPrefs(f, b) && std::fabs(b.pip_px - 0.123) < 1e-6 && std::fabs(b.pip_py - 0.456) < 1e-6); }
     // 6. round trip incl. every field, and the temp file is gone
     { Prefs a; a.start_mode = Mode::Split; a.pip_corner = Corner::TL; a.pip_frac = 0.4; a.split_ratio = 0.33; a.auto_cam_reverse = false; a.cam_fill = true; a.cam_mirror = true; a.cam_flip = true;
-      a.cam_zoom = 2.25; a.cam_cx = 0.2; a.cam_cy = 0.8; a.dbg_gear = 2; a.dbg_driving = 1; a.dbg_night = 2; a.start_settings = true;
+      a.cam_zoom = 2.25; a.cam_cx = 0.2; a.cam_cy = 0.8; a.dbg_gear = 2; a.dbg_driving = 1; a.dbg_night = 2; a.start_settings = true; a.exp_hd_calling = 1; a.exp_hw_decode = true;
       CHECK(UiController::savePrefs(f, a)); Prefs b; CHECK(UiController::loadPrefs(f, b));
       CHECK(b.start_mode == a.start_mode && b.pip_corner == a.pip_corner && std::fabs(b.pip_frac - 0.4) < 1e-6 && std::fabs(b.split_ratio - 0.33) < 1e-6 && !b.auto_cam_reverse &&
             b.cam_fill && b.cam_mirror && b.cam_flip && std::fabs(b.cam_zoom - 2.25) < 1e-6 && std::fabs(b.cam_cx - 0.2) < 1e-6 && std::fabs(b.cam_cy - 0.8) < 1e-6 &&
-            b.dbg_gear == 2 && b.dbg_driving == 1 && b.dbg_night == 2 && b.start_settings);
+            b.dbg_gear == 2 && b.dbg_driving == 1 && b.dbg_night == 2 && b.start_settings && b.exp_hd_calling == 1 && b.exp_hw_decode);
       CHECK(::access((f + ".tmp").c_str(), F_OK) != 0); }
+    // 6b. Settings > Experimental: default off, every value round-trips, out-of-range values from a hand-edited file are clamped
+    { Prefs d; CHECK(d.exp_hd_calling == 0 && !d.exp_hw_decode); }
+    { Prefs a; a.exp_hd_calling = 2; a.exp_hw_decode = true; CHECK(UiController::savePrefs(f, a)); Prefs b; CHECK(UiController::loadPrefs(f, b)); CHECK(b.exp_hd_calling == 2 && b.exp_hw_decode); }
+    put(f, "exp_hd_calling=99\nexp_hw_decode=1\n"); { Prefs p; UiController::loadPrefs(f, p); CHECK(p.exp_hd_calling == 2 && p.exp_hw_decode); }
+    put(f, "exp_hd_calling=-5\n"); { Prefs p; UiController::loadPrefs(f, p); CHECK(p.exp_hd_calling == 0); }
     // 7. unwritable location: reports failure instead of crashing
     { Prefs a; CHECK(!UiController::savePrefs("/nonexistent-dir/x/prefs.conf", a)); }
     std::remove(f.c_str());
+    // 8. update-status line -> Debug SOFTWARE row text (UiController::parseUpdateStatus; see aab-update-fetch for the writer side)
+    { std::string label, hint;
+      UiController::parseUpdateStatus("idle 1000", 1042, label, hint); CHECK(label == "Up to date" && hint == "Checked 42 s ago");
+      UiController::parseUpdateStatus("idle bogus", 1042, label, hint); CHECK(label == "Up to date" && hint == "Not checked yet");
+      UiController::parseUpdateStatus("checking", 0, label, hint); CHECK(label == "Checking for updates...");
+      UiController::parseUpdateStatus("downloading 52000000 260000000 buildroot-20250115", 0, label, hint);
+      CHECK(label == "Downloading 20 %" && hint == "52 of 260 MB - buildroot-20250115");
+      UiController::parseUpdateStatus("downloading 10 0 buildroot-20250115", 0, label, hint); CHECK(label == "Downloading 0 %");   // no total yet: no div-by-zero
+      UiController::parseUpdateStatus("installing buildroot-20250115", 0, label, hint); CHECK(label == "Installing buildroot-20250115..." && hint == "Writing the other slot");
+      UiController::parseUpdateStatus("staged buildroot-20250115", 0, label, hint); CHECK(label == "Ready: buildroot-20250115" && hint == "Restart into it below (two taps)");
+      UiController::parseUpdateStatus("failed low disk space", 0, label, hint); CHECK(label == "Update failed" && hint == "low disk space");
+      UiController::parseUpdateStatus("", 0, label, hint); CHECK(label.empty() && hint.empty());               // unknown/empty: caller (Menu) applies its own default
+      UiController::parseUpdateStatus("garbage line here", 0, label, hint); CHECK(label.empty() && hint.empty()); }
     std::printf(fails ? "%d FAILED\n" : "ALL PASSED\n", fails); return fails != 0;
 }

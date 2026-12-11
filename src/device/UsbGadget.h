@@ -72,6 +72,7 @@ public:
         forceCleanup(config);
 
         run("modprobe libcomposite");
+        run("modprobe usb_f_fs");   // FunctionFS: a separate module; configfs can autoload it, but do not depend on that
         run("mount -t configfs none /sys/kernel/config 2>/dev/null || true");
 
         run("mkdir -p " + base);

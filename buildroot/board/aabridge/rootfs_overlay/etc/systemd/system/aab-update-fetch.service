@@ -1,0 +1,6 @@
+[Unit]
+Description=Fetch and install an update bundle from the owner's server
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/aab-update-fetch

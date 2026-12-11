@@ -14,10 +14,10 @@ while [ $# -gt 0 ]; do
     --prefs) PREFS="$2"; shift ;;
     --seed-sdreq) SEEDSDREQ="$2"; shift ;;   # a recorded phone service-discovery request, installed ONLY if the card has none yet (the real one is recorded when the phone connects)
     --firmware-dir) FWDIR="$2"; shift ;;   # dir of Bluetooth patch files (brcm/*.hcd): installed into /lib/firmware (the BCM20702B0 dongle needs BCM20702B0-19ff-0239.hcd or its SCO audio toward the vehicle is silent)
-    --md-cert-dir) MDCERT="$2"; shift ;;
-    --no-probe) NOPROBE=1 ;;
+    --md-cert-dir) MDCERT="$2"; shift ;;        # dir with md_cert.pem + md_key.pem (+ optional galroot_cert.pem): installed on the card, the replaced files are backed up as *.prev
+    --no-probe) NOPROBE=1 ;;                     # remove a leftover /etc/aa-bridge/probe dir (old cards)
     --onboard-bt) ONBOARD_BT="$2"; shift ;;      # off|on: dtoverlay=disable-bt in the boot partition's config.txt (two USB dongles carry both Bluetooth roles; Wi-Fi unaffected)
-    --bluez-justworks) BLUEZ_JW=1 ;;             # JustWorksRepairing=always in /etc/bluetooth/main.conf (ATS2851 dongles: no User Confirmation Negative Reply)   # dir with md_cert.pem + md_key.pem (+ optional galroot_cert.pem): installed on the card, the replaced files are backed up as *.prev
+    --bluez-justworks) BLUEZ_JW=1 ;;             # JustWorksRepairing=always in /etc/bluetooth/main.conf (ATS2851 dongles: no User Confirmation Negative Reply)
     *) echo "unknown option $1"; exit 2 ;;
   esac; shift
 done
@@ -26,7 +26,7 @@ file "$BIN" | grep -q 'ARM aarch64' || { echo "refusing: $BIN is not an aarch64 
 
 DEV=$(lsblk -dno NAME,SIZE,TRAN | awk '$3=="usb" && $2!="0B"{print $1}' | head -1)
 [ -n "$DEV" ] || { echo "NO CARD FOUND (reader slot empty?)"; exit 3; }
-PART="/dev/${DEV}2"; MNT=/root/aa-bridge-sdcard/root
+PART="/dev/${DEV}2"; MNT=${AAB_CARD_MNT:-$(mktemp -d)}             # mount point (AAB_CARD_MNT, else a fresh temp dir)
 [ -b "$PART" ] || { echo "no root partition $PART"; exit 3; }
 umount "$MNT" 2>/dev/null || true
 mount "$PART" "$MNT"
@@ -67,7 +67,7 @@ if [ "$SCRIPTS" = 1 ]; then
   if [ -f "$NMS" ] && grep -q '^WirelessEnabled=false' "$NMS"; then sed -i 's/^WirelessEnabled=false/WirelessEnabled=true/' "$NMS"; echo "NetworkManager WirelessEnabled -> true"; fi
   for u in hostapd dnsmasq; do rm -f "$MNT/etc/systemd/system/multi-user.target.wants/$u.service" && echo "disabled system $u.service"; done
 fi
-# head-unit TLS identity for the phone-facing side (install if missing; public well-known AA HU pair)
+# head-unit TLS identity for the phone-facing side (install if missing; user-supplied pair in assets/hu)
 HUDIR="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)/assets/hu"
 [ -d "$HUDIR" ] || HUDIR="$(dirname "$0")/hu"
 if [ -f "$HUDIR/hu_cert.pem" ] && [ ! -f "$MNT/etc/aa-bridge/hu_cert.pem" ]; then
@@ -93,14 +93,14 @@ if [ -n "$MDCERT" ]; then
   done
   echo "phone-side cert installed from $MDCERT (previous kept as *.prev)"
 fi
-[ -n "${NOPROBE:-}" ] && rm -rf "$MNT/etc/aa-bridge/probe" 2>/dev/null; true   # --no-probe: kept for old invocations (the probe experiment is gone)
+[ -n "${NOPROBE:-}" ] && rm -rf "$MNT/etc/aa-bridge/probe" 2>/dev/null; true   # --no-probe: leftover dir from old cards
 # always report which phone-side cert the card now holds and how long it has left (the truck rejects an expired one: AUTH_COMPLETE -24)
 if [ -f "$MNT/etc/aa-bridge/md_cert.pem" ]; then
   END=$(openssl x509 -in "$MNT/etc/aa-bridge/md_cert.pem" -noout -enddate | cut -d= -f2); LEFT=$(( ($(date -d "$END" +%s) - $(date +%s)) / 86400 ))
-  echo "md cert on card: expires $END ($LEFT days left)$([ "$LEFT" -lt 30 ] && echo '   <<< WARNING: under 30 days, refresh it (--md-cert-dir)')"
+  echo "md cert on card: expires $END ($LEFT days left)$([ "$LEFT" -lt 30 ] && echo '   <<< WARNING: under 30 days left')"
 fi
 if [ -n "${ONBOARD_BT:-}" ]; then
-  BOOTP="/dev/${DEV}1"; BOOTM=/root/aa-bridge-sdcard/boot; mkdir -p "$BOOTM"; umount "$BOOTM" 2>/dev/null || true; mount "$BOOTP" "$BOOTM"
+  BOOTP="/dev/${DEV}1"; BOOTM=${AAB_CARD_BOOT_MNT:-$(mktemp -d)}; mkdir -p "$BOOTM"; umount "$BOOTM" 2>/dev/null || true; mount "$BOOTP" "$BOOTM"
   CT="$BOOTM/config.txt"; [ -f "$CT" ] || { echo "no config.txt on the boot partition"; umount "$BOOTM"; exit 2; }
   sed -i '/^dtoverlay=disable-bt$/d' "$CT"
   if [ "$ONBOARD_BT" = off ]; then echo "dtoverlay=disable-bt" >> "$CT"; rm -f "$MNT/etc/systemd/system/multi-user.target.wants/hciuart.service"; echo "onboard Bluetooth DISABLED (dtoverlay=disable-bt, hciuart off)";

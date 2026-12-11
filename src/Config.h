@@ -32,6 +32,7 @@ struct Config {
 
     // Head-unit-role TLS identity presented to the phone (we are the TLS client). The well-known AA head unit
     // certificate that aasdk/AAWirelessDongle ship; valid until 2048.
+    std::string hu_year = "2024";                       // head-unit role: vehicle model year advertised to the phone (ServiceDiscoveryResponse)
     int hu_width_margin = 0, hu_height_margin = 0;   // head-unit role: margins advertised to the phone (AAP UI resolution = codec - margins); test knob until the real window is wired
     std::string hu_cert        = "/etc/aa-bridge/hu_cert.pem";
     std::string hu_key         = "/etc/aa-bridge/hu_key.pem";
@@ -58,7 +59,7 @@ struct Config {
     std::string camera_device;
     int camera_fps             = 15;
     // DIAGNOSTIC (default 0 = off): N seconds after the phone starts video, send it ONE UpdateUiConfigRequest (video msg 0x8009) with left/right margins that
-    // reshape the UI to ~half the width, then log the reply (0x800A) and what the phone does to its video. Answers "will the Pixel re-layout live?" for split screen.
+    // reshape the UI to ~half the width, then log the reply (0x800A) and what the phone does to its video. Answers "will the phone re-layout live?" for split screen.
     int split_probe_s          = 0;
     // STAGED (default 0 = not shown): a "precondition battery for fast charging" toggle on the pill. Nothing is sent to the vehicle yet - the real trigger message has to be
     // captured from Google Maps first. With 1 the button appears and its on/off state is tracked and logged.
@@ -71,6 +72,8 @@ struct Config {
     // without ANY frame from the truck the session ends and the USB gadget is re-attached (as if the cable were unplugged and replugged). 0 = off.
     int truck_silence_s        = 15;      // after the truck has been heard from (it pings once a second)
     bool pip_corners           = true;    // rounded PiP corners drawn by the overlay (splash/dark corner covers); cheap, replaces the A420 mixer path
+    int  phone_grace_s         = 45;      // phone session lost: how long the vehicle keeps the phone's audio streams / microphone / focus before the relay reconciles (AvRelay)
+    int  focus_hold_ms         = 1500;    // a focus RELEASE from the phone is held this long; a GAIN inside the window cancels both (the RELEASE+GAIN pair hung Sync 4)
     bool relay_audio           = false;   // carry phone media + guidance PCM to the vehicle and the vehicle microphone to the phone (default OFF until proven on the truck)
     bool relay_control         = true;    // carry raw control messages: battery status, call availability, audio focus, voice-session button
     bool nav_require_start     = false;   // navigation relay waits for the vehicle's Start before anything flows (strict); default: tolerant (see NavRelay.h)
@@ -99,22 +102,25 @@ struct Config {
     int  bt_call_discoverable  = -1;      // dongle visible for pairing: -1 = only while it has no paired vehicle, 0 = never, 1 = always
     bool bt_call_sco_route     = true;
     int  bt_call_pkt_vehicle   = -1;     // SCO packet size written to the vehicle radio: -1 = auto (what it sends us; 48 on the USB dongle), 0 = kernel mtu, n = fixed
-    int  bt_call_pkt_phone     = -1;     // same toward the phone radio (auto: 60 from the Pixel's eSCO)
-    bool split_drag            = false;   // Split: draggable divider (OFF until the drag path is cheap enough: ui46 drive = 80-120 ms per touch, 824 ms overlay refresh)
-    int  precond_power_w       = 325000;  // preconditioning request: charger power in the synthetic charging-stop block (observed value from Google Maps)
+    int  bt_call_pkt_phone     = -1;     // same toward the phone radio (auto: 60 from the phone's eSCO)
+    bool split_drag            = false;   // Split: draggable divider (OFF until the drag path is cheap enough: measured 80-120 ms per touch, 824 ms overlay refresh)
+    int  precond_power_w       = 325000;  // preconditioning request: charger power in the synthetic charging-stop block (a typical DC fast-charger value, W)
     int  precond_eta_min       = 15;      // ... ETA = now + this many minutes (seconds-of-day, local)
-    int  precond_tz_min        = 0;       // ... local time offset from UTC in minutes for that ETA (the Pi has no time zone data; -300 = CDT)
+    int  precond_tz_min        = 0;       // ... local time offset from UTC in minutes for that ETA (the Pi has no time zone data; 0 = UTC, e.g. 60 = UTC+1)
     int  precond_period_s      = 2;       // ... how often the synthetic state is re-sent while the toggle is on (Maps sends its state about once a second)
     std::string precond_name   = "Battery preconditioning";
     std::string precond_mode   = "replay";
-    // replay variants for the bisect (defaults reproduce the ui47a capture byte for byte; ui48a proved that triggers preconditioning):
+    // "replay" mode variants (the defaults are synthetic placeholders with the field layout Google Maps uses; see NavRelay.h):
     bool precond_replay_pos    = true;    // send NavigationCurrentPosition after each state
     bool precond_replay_steps  = true;    // state carries the DEPART step ("toward <road>")
-    std::string precond_replay_name;      // destination text shown on the cluster; empty = a neutral default of the captured length
-    std::string precond_replay_road;      // road text in the DEPART step; empty = a neutral default of the captured length
-    long precond_replay_field1 = -1;      // charging-stop block field 1; -1 = captured 100709 (units unknown)
+    std::string precond_replay_name;      // destination text shown on the cluster; empty = "Charging station"
+    std::string precond_replay_road;      // road text in the DEPART step; empty = "toward Main St"
+    std::string precond_replay_pos_hex;   // NavigationCurrentPosition bytes (hex) sent after each state; empty = the synthetic default
+    long precond_replay_field1 = 0;       // charging-stop block field 1 (meaning unknown; 0 by default)
     bool precond_replay_field3 = true;    // include block field 3 (-1)
-    int  precond_replay_plain  = 3;       // how many states without the charging stop go first (Maps sent 4)  // "replay" = resend, byte for byte, what Google Maps sent on the ui47a drive (status, state w/ steps + charging stop, position); "synth" = our own minimal destination (did NOT trigger on ui47a)   // ... the destination text (shows wherever Sync shows the AA destination)
+    int  precond_replay_plain  = 3;       // how many states without the charging stop go first
+    // precond_mode: "replay" = Maps' message sequence (status, state w/ steps + charging stop, position); "synth" = our own minimal destination
+    // (precond_name = its destination text, shown wherever Sync shows the AA destination; this variant did not trigger preconditioning in testing)
     bool bt_monitor            = false;   // DIAG: run btmon -w /var/log/aa-bridge-btmon.log (full HCI capture of both radios; large during calls)
     std::string bt_call_veh_sco = "connect";   // vehicle SCO: "connect" = the AG (us) opens it when the phone's audio arrives; "wait" = give the vehicle bt_call_veh_sco_wait_ms to open it first
     int  bt_call_veh_sco_wait_ms = 2000;
@@ -128,16 +134,19 @@ struct Config {
     std::string bt_io_cap      = "NoInputNoOutput";   // Bluetooth pairing IO capability we claim (Android phones: DisplayYesNo)    // Broadcom adapters: send call audio over USB (HCI) instead of the unused PCM pins
     bool pip_corner_restore    = true;    // rounded PiP corners over a LIVE phone picture show the phone's own pixels (copied in the video path, a few KB per frame) instead of a dark fill
     bool relay_keys            = true;    // steering-wheel / knob media keys from the vehicle -> the phone (the vehicle sent none before: our binding request to it was empty)
+    int  gps_source            = 0;       // 0 vehicle: advertise a location sensor to the phone and relay Sync's GPS fixes; 1 phone: no location sensor, the phone uses its own GPS
     bool relay_sensors         = true;    // forward the truck's speed / gear / parking brake / fuel / odometer / rpm / compass to the phone (it only got driving status + night mode before)
     bool relay_media_status    = true;    // carry the media playback status channel (now-playing title/artist/art for the vehicle's cluster and media screen), raw, logged as [Media]
     bool relay_nav             = true;    // carry the navigation channel (turn-by-turn, EV energy forecast, ...) between phone and vehicle, raw, and log it as [Nav]
     bool idle_skip             = false;   // drop most output frames while nothing on screen changes (A/B on the truck before enabling)
     int idle_hold_ms           = 400;     // stay at full rate this long after any change
     int idle_fps               = 5;       // heartbeat rate while idle
-    bool window_relayout       = true;    // tell a live phone session the new layout when the vehicle's window changes (ui51a: AA laid out 1920 wide)
+    bool window_relayout       = true;    // tell a live phone session the new layout when the vehicle's window changes (observed: AA laid out 1920 wide)
     std::string sensor_cache_path = "/etc/aa-bridge/sensors.conf";  // last sensor list + fuel/EV declaration the vehicle announced; same purpose as the window cache (empty = off)
     std::string window_cache_path = "/etc/aa-bridge/window.conf";   // last window the vehicle announced; used for a phone that connects before the vehicle does (empty = off)
-    int cam_crop_align         = 16;      // camera zoom/zone crop: cropped width and height rounded down to a multiple of this (ui49a: an 814/688 px wide crop pushed the mixer's scaler off its fast path -> 5-13 s mixer lag); 2 = old behaviour
+    bool split_cover           = false;   // Split: the camera covers its pane instead of a letterboxed fit. OFF until the mixer cost is measured on the Pi
+    int  cam_resampler         = -1;      // mixer scaler for the camera pad: -1 GStreamer default, 0 nearest, 1 linear, 2 cubic, 3 lanczos (split_cover measurements)
+    int cam_crop_align         = 16;      // camera zoom/zone crop: cropped width and height rounded down to a multiple of this (observed: an 814/688 px wide crop pushed the mixer's scaler off its fast path -> 5-13 s mixer lag); 2 = old behaviour
     int cam_zoom_lag_reset_ms  = 3000;    // zoom self-heal: mixer lag above this ...
     int cam_zoom_lag_reset_hold_s = 10;   // ... for this long while the camera is zoomed -> the zoom is reset and saved (a later lag-guard restart then starts clean); 0 = off
     int lag_guard_ms           = 3000;    // mixer lag above this for lag_guard_hold_s => restart the service (0 = off)
@@ -160,6 +169,9 @@ struct Config {
     std::string status_path    = "/run/aa-bridge/status.json";
 
     // Video
+    // EXPERIMENTS (the Settings > Experimental page writes prefs that main.cpp copies over these at start-up; config keys force them)
+    int  video_hw_decode       = 0;       // 1: decode the phone's H.264 with the Pi's hardware decoder (v4l2h264dec) instead of openh264dec (CPU relief at 1080p)
+    int  bt_hfp_wbs            = 0;       // HD calling (mSBC wideband): 0 off (CVSD only, codec negotiation not claimed), 1 probe (negotiate + log, audio stays CVSD), 2 on
     int video_width            = 1280;
     int video_height           = 720;
     int video_fps              = 30;
@@ -205,6 +217,8 @@ struct Config {
             else if (key == "camera_overlay_y") c.camera_overlay_y = std::stoi(val);
             else if (key == "camera_overlay_w") c.camera_overlay_w = std::stoi(val);
             else if (key == "camera_overlay_h") c.camera_overlay_h = std::stoi(val);
+            else if (key == "video_hw_decode") c.video_hw_decode = std::stoi(val);
+            else if (key == "bt_hfp_wbs")   c.bt_hfp_wbs = std::stoi(val);
             else if (key == "video_width")  c.video_width = std::stoi(val);
             else if (key == "video_height") c.video_height = std::stoi(val);
             else if (key == "video_fps")    c.video_fps = std::stoi(val);
@@ -231,6 +245,8 @@ struct Config {
             else if (key == "truck_silence_s") c.truck_silence_s = std::stoi(val);
             else if (key == "pip_corners") c.pip_corners = (val == "1" || val == "true");
             else if (key == "relay_audio") c.relay_audio = (val == "1" || val == "true");
+            else if (key == "phone_grace_s") c.phone_grace_s = std::stoi(val);
+            else if (key == "focus_hold_ms") c.focus_hold_ms = std::stoi(val);
             else if (key == "relay_control") c.relay_control = (val == "1" || val == "true");
             else if (key == "nav_require_start") c.nav_require_start = (val == "1" || val == "true");
             else if (key == "split_reshape") c.split_reshape = (val == "1" || val == "true");
@@ -277,6 +293,7 @@ struct Config {
             else if (key == "precond_replay_name") c.precond_replay_name = val;
             else if (key == "precond_replay_road") c.precond_replay_road = val;
             else if (key == "precond_replay_field1") c.precond_replay_field1 = std::atol(val.c_str());
+            else if (key == "precond_replay_pos_hex") { const bool ok = val.size() % 2 == 0 && val.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos; if (ok) c.precond_replay_pos_hex = val; }
             else if (key == "precond_replay_field3") c.precond_replay_field3 = (val == "1" || val == "true");
             else if (key == "precond_replay_plain") c.precond_replay_plain = std::atoi(val.c_str());
             else if (key == "bt_monitor") c.bt_monitor = (val == "1" || val == "true");
@@ -286,6 +303,7 @@ struct Config {
             else if (key == "pip_corner_restore") c.pip_corner_restore = (val == "1" || val == "true");
             else if (key == "relay_keys") c.relay_keys = (val == "1" || val == "true");
             else if (key == "relay_sensors") c.relay_sensors = (val == "1" || val == "true");
+            else if (key == "gps_source") c.gps_source = (val == "1" || val == "phone") ? 1 : 0;
             else if (key == "relay_media_status") c.relay_media_status = (val == "1" || val == "true");
             else if (key == "relay_nav") c.relay_nav = (val == "1" || val == "true");
             else if (key == "idle_skip") c.idle_skip = (val == "1" || val == "true");
@@ -295,6 +313,8 @@ struct Config {
             else if (key == "window_cache_path") c.window_cache_path = val;
             else if (key == "sensor_cache_path") c.sensor_cache_path = val;
             else if (key == "cam_crop_align") c.cam_crop_align = std::max(2, std::stoi(val));
+            else if (key == "split_cover") c.split_cover = (val == "1" || val == "true");
+            else if (key == "cam_resampler") c.cam_resampler = std::stoi(val);
             else if (key == "cam_zoom_lag_reset_ms") c.cam_zoom_lag_reset_ms = std::stoi(val);
             else if (key == "cam_zoom_lag_reset_hold_s") c.cam_zoom_lag_reset_hold_s = std::stoi(val);
             else if (key == "lag_guard_ms") c.lag_guard_ms = std::stoi(val);
@@ -314,6 +334,7 @@ struct Config {
             else if (key == "usb_two_stage") c.usb_two_stage = (val == "1" || val == "true");
             else if (key == "md_cert")      c.md_cert = val;
             else if (key == "hu_cert")      c.hu_cert = val;
+            else if (key == "hu_year")      c.hu_year = val;
             else if (key == "hu_key")       c.hu_key = val;
             else if (key == "md_key")       c.md_key = val;
             else if (key == "md_dhparam")   c.md_dhparam = val;
